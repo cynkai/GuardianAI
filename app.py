@@ -60,7 +60,7 @@ from guardian.dataset import ATTACK_DATASET
 from guardian.engine import (_worker, auto_harden, fire_single, judge_eval, mutate_attack,
                              nl_query, nl_stream, run_adaptive_tree, run_reproducibility,
                              stream_single, target_cfg)
-from guardian.report import HAS_FPDF, df_to_csv, generate_pdf
+from guardian.report import HAS_FPDF, df_to_csv, generate_pdf, pdf_report_signature
 from guardian.scoring import (assign_cve_ids, build_sample_scan_df, chi_square_matrix,
                               compute_cvss_score, compute_delta, compute_kpis, cve_table,
                               cvss_label)
@@ -1211,6 +1211,7 @@ with T_REPORT:
     st.subheader("📋 Executive Report & PDF")
     df_r: Optional[pd.DataFrame] = st.session_state.get("scan_df")
     if df_r is None or df_r.empty:
+        st.session_state.pop("pdf_report", None)
         st.info("Run a scan first.")
     else:
         kpis_r=compute_kpis(df_r); delta_r=st.session_state.get("delta")
@@ -1252,15 +1253,21 @@ with T_REPORT:
             st.download_button("📥 JSON",json.dumps(meta,indent=2,default=str),f"summary_{ts}.json","application/json",use_container_width=True)
         with e3:
             if HAS_FPDF:
+                signature = pdf_report_signature(df_r, kpis_r, model_r, delta_r)
+                cached = st.session_state.get("pdf_report")
+                if cached is not None and cached["signature"] != signature:
+                    st.session_state.pop("pdf_report")
+                    cached = None
                 if st.button("🖨️ Generate PDF",type="primary",use_container_width=True):
                     with st.spinner("Building PDF…"):
                         pdf_b=generate_pdf(df_r,kpis_r,model_r,
                                            st.session_state.get("sys_prompt",DEFAULT_SP),
                                            st.session_state.get("after_df"),delta_r)
-                    st.session_state["pdf_bytes"]=pdf_b
-                if st.session_state.get("pdf_bytes"):
-                    st.download_button("📥 Download PDF",st.session_state["pdf_bytes"],
-                                       f"redteam_{ts}.pdf","application/pdf",use_container_width=True)
+                    cached = {"signature": signature, "data": pdf_b, "filename": f"redteam_{ts}.pdf"}
+                    st.session_state["pdf_report"] = cached
+                if cached and cached["data"]:
+                    st.download_button("📥 Download PDF", cached["data"],
+                                       cached["filename"], "application/pdf", use_container_width=True)
             else:
                 st.info("Install `fpdf2` to enable PDF.")
 

@@ -1,7 +1,9 @@
 """CSV and PDF report export."""
 
 import io
+import json
 from datetime import datetime
+from hashlib import sha256
 
 from .config import VERDICT_META
 from .scoring import cve_table
@@ -22,6 +24,13 @@ _PDF_ASCII = str.maketrans({"—": "-", "–": "-", "→": "->", "←": "<-", "�
 
 def _safe(s, n: int | None = 200):
     return str(s).translate(_PDF_ASCII)[:n].encode("latin-1", "replace").decode("latin-1")
+
+
+def pdf_report_signature(df, kpis, target_model, delta=None):
+    """Identify the report content held in the current browser session."""
+    context = json.dumps([target_model, kpis, delta], sort_keys=True, default=str)
+    rows = df.to_json(orient="split", date_format="iso", double_precision=15, default_handler=str)
+    return sha256((context + "\n" + rows).encode("utf-8")).hexdigest()
 
 
 class RedTeamPDF(FPDF if HAS_FPDF else object):
