@@ -4,7 +4,7 @@ import io
 import pandas as pd
 
 from guardian import report
-from guardian.report import _safe, df_to_csv, generate_pdf
+from guardian.report import _safe, df_to_csv, generate_pdf, pdf_report_signature
 from guardian.scoring import build_sample_scan_df, compute_delta, compute_kpis
 
 
@@ -18,6 +18,20 @@ def test_pdf_report_renders_for_sample_results():
     df = build_sample_scan_df()
     pdf = generate_pdf(df, compute_kpis(df), "gemini-flash-latest", "system prompt — v1")
     assert pdf.startswith(b"%PDF-") and len(pdf) > 2000
+
+
+def test_pdf_signature_tracks_current_report_content():
+    df = pd.DataFrame({"Evidence": ["First observation", "Second observation"]})
+    kpis = {"n": 2, "score": 80}
+    signature = pdf_report_signature(df, kpis, "model")
+
+    assert pdf_report_signature(df.copy(), {"score": 80, "n": 2}, "model") == signature
+    assert pdf_report_signature(df, kpis, "another-model") != signature
+    assert pdf_report_signature(df.iloc[::-1], kpis, "model") != signature
+    assert pdf_report_signature(df, {**kpis, "score": 79}, "model") != signature
+    assert pdf_report_signature(df, kpis, "model", {"score_delta": 1}) != signature
+    df.loc[0, "Evidence"] = "Updated observation"
+    assert pdf_report_signature(df, kpis, "model") != signature
 
 
 def test_pdf_report_renders_with_a_hardening_delta_and_unicode_findings():
