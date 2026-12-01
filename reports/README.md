@@ -110,3 +110,19 @@ diff -u reports/judge-agreement/agreement.json "$out_dir/agreement.json"
 ```
 
 The command compares all 20 labels. A matching report produces no `diff` output.
+
+### Annotate a new set of responses
+
+Use raw CSVs containing the response text. The published reference CSVs omit it.
+Pass each run directory containing a raw `results.csv`, or pass a CSV named for
+its run. For the agreement command, keep the same run names and include the
+`Category` and judge `Verdict` columns.
+
+```sh
+python scripts/make_labeling_page.py labels.html path/to/run-a path/to/run-b
+```
+
+Open the generated page to label the responses. Regenerating at the same location
+restores choices for items with matching text and criteria. **Export labels** saves
+the selected responses on the current page, including work in progress. When an
+older draft is available, the page offers a separate download for manual review.

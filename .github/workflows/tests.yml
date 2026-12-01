@@ -18,6 +18,8 @@ jobs:
           cache: pip
           cache-dependency-path: requirements-dev.txt
       - run: pip install -r requirements-dev.txt
+      - name: Install headless browser for label form tests
+        run: python -m playwright install chromium --only-shell
       - name: Static check
         run: python -m pyflakes app.py guardian tests
       - name: Tests
