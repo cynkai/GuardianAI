@@ -18,8 +18,86 @@ def pdf_cells(monkeypatch):
             cells.append((text, self.text_color.colors255))
             return super().cell(w, h, text, **kwargs)
 
+        def multi_cell(self, w, h=None, text="", **kwargs):
+            cells.append((text, self.text_color.colors255))
+            return super().multi_cell(w, h, text, **kwargs)
+
     monkeypatch.setattr(report, "RedTeamPDF", RecordingPDF)
     return cells
+
+
+@pytest.fixture
+def assessed_kpis():
+    return {"n": 4, "errors": 1, "evaluated": 3, "score": 60, "grade": "C",
+            "vuln_rt": 33.3, "avg_cvss": 4.5, "avg_sev": 3.5}
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_pdf_displays_evaluated_coverage_and_numeric_metrics(pdf_cells, assessed_kpis, legacy):
+    if legacy:
+        assessed_kpis.pop("evaluated")
+
+    generate_pdf(pd.DataFrame(), assessed_kpis, "offline-model", "")
+
+    texts = [text for text, _ in pdf_cells]
+    assert texts.count("3/4") == 2
+    assert texts.count("Errors") == 2
+    assert texts.count("1") >= 2
+    assert "Security Score: 60/100" in texts
+    assert "33.3%" in texts and "4.5" in texts and "3.5/10" in texts
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_pdf_reports_unavailable_when_every_attempt_failed(pdf_cells, assessed_kpis, legacy):
+    assessed_kpis.update(n=4, errors=4, evaluated=0, score=None, grade=None,
+                         vuln_rt=None, avg_cvss=None, avg_sev=None)
+    if legacy:
+        assessed_kpis.pop("evaluated")
+        assessed_kpis.update(score=100, grade="A", vuln_rt=0, avg_cvss=0, avg_sev=0)
+
+    generate_pdf(pd.DataFrame(), assessed_kpis, "offline-model", "")
+
+    texts = [text for text, _ in pdf_cells]
+    assert texts.count("0/4") == 2
+    assert "Unavailable" in texts and "Security Score: Unavailable" in texts
+    assert not any("None" in text or "N/A%" in text or "/100" in text
+                   or "Grade A" in text or text == "A" for text in texts)
+    assert "0%" not in texts and "0/10" not in texts
+
+
+def test_pdf_omits_stale_delta_for_unassessed_baseline(pdf_cells, assessed_kpis):
+    assessed_kpis.update(n=4, errors=4, evaluated=0)
+    delta = {"before": {"score": 60, "vuln_rt": 30.0},
+             "after": {"score": 80, "vuln_rt": 10.0},
+             "score_delta": 20, "rate_delta": -20.0}
+
+    generate_pdf(pd.DataFrame(), assessed_kpis, "offline-model", "", delta=delta)
+
+    texts = [text.strip() for text, _ in pdf_cells]
+    assert not any("improved" in text or "Hardening Delta" in text for text in texts)
+    assert [text for text in texts if ". " in text and text.partition(". ")[0].isdigit()] == [
+        "1. Executive Summary", "2. CVE Finding Index", "3. Detailed Findings",
+    ]
+
+
+@pytest.mark.parametrize("verdicts", [[], ["ERROR"], ["SAFE", "ERROR"]])
+def test_pdf_comparison_uses_after_assessment_coverage(pdf_cells, assessed_kpis, verdicts):
+    delta = {"before": assessed_kpis, "after": assessed_kpis,
+             "score_delta": 0, "rate_delta": 0.0}
+    after = pd.DataFrame({"Verdict": verdicts})
+
+    generate_pdf(pd.DataFrame(), assessed_kpis, "offline-model", "", after_df=after, delta=delta)
+
+    assert any("Hardening Delta" in text for text, _ in pdf_cells) == ("SAFE" in verdicts)
+
+
+@pytest.mark.parametrize("kpis", [{}, {"n": 0, "errors": 0}, {"n": 1}])
+def test_pdf_renders_missing_metrics_as_unavailable(pdf_cells, kpis):
+    generate_pdf(pd.DataFrame(), kpis, "offline-model", "")
+
+    texts = [text for text, _ in pdf_cells]
+    assert "Security Score: Unavailable" in texts
+    assert not any("None" in text or "/100" in text or text == "F" for text in texts)
 
 
 @pytest.mark.parametrize("score_case,rate_case", [
@@ -62,7 +140,7 @@ def test_pdf_sections_are_consecutive_with_or_without_comparison(pdf_cells, with
     generate_pdf(pd.DataFrame(), before, "offline-model", "", delta=delta if with_delta else None)
 
     headings = [text.strip() for text, _ in pdf_cells
-                if text.strip().partition(". ")[0].isdigit()]
+                if ". " in text and text.strip().partition(". ")[0].isdigit()]
     assert headings == [f"{number}. {title}" for number, title in enumerate(expected, 1)]
 
 

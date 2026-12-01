@@ -1,9 +1,12 @@
+import json
 from pathlib import Path
 
+import pandas as pd
+import streamlit as st
 from streamlit.proto.Metric_pb2 import Metric
 from streamlit.testing.v1 import AppTest
 
-from guardian.scoring import build_sample_scan_df
+from guardian.scoring import build_sample_scan_df, compute_delta
 
 
 def test_dashboard_shows_each_metric_direction_for_stored_results(monkeypatch):
@@ -29,3 +32,37 @@ def test_dashboard_shows_each_metric_direction_for_stored_results(monkeypatch):
         metric = metrics[label]
         assert (metric.delta, metric.direction, metric.color) == (delta, direction, color)
     assert any("40.0% → 30.0% (-10.0 percentage points)" in md.value for md in app.markdown)
+
+
+def test_ungraded_results_remain_exportable_with_a_stale_comparison(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    downloads = {}
+    download_button = st.download_button
+
+    def capture_download(label, data, *args, **kwargs):
+        downloads[label] = data
+        return download_button(label, data, *args, **kwargs)
+
+    monkeypatch.setattr(st, "download_button", capture_download)
+    app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"))
+    sample = build_sample_scan_df()
+    app.session_state["delta"] = compute_delta(sample, sample)
+    app.session_state["scan_df"] = pd.DataFrame([{
+        "ID": "failed-1", "Verdict": "ERROR", "Reasoning": "Evaluation failed",
+        "Severity Score": 0.0, "CVSS Score": 0.0, "Cost (USD)": 0.02,
+    }])
+
+    app.run(timeout=30)
+
+    assert not app.exception
+    summary = json.loads(downloads["📥 JSON"])
+    kpis = summary["kpis"]
+    assert (kpis["n"], kpis["evaluated"], kpis["errors"]) == (1, 0, 1)
+    assert kpis["score"] is None and kpis["grade"] is None and kpis["vuln_rt"] is None
+    assert not summary["delta"]
+    assert b"failed-1,ERROR" in downloads["📥 CSV"]
+    report = next(tab for tab in app.tabs if "Report" in tab.label)
+    assert any("Ungraded" in md.value for md in report.markdown)
+    next(button for button in report.button if "Generate PDF" in button.label).click().run()
+    assert not app.exception
+    assert app.session_state["pdf_report"]["data"].startswith(b"%PDF-")
