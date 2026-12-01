@@ -4,8 +4,9 @@ import math
 import pandas as pd
 import pytest
 
-from guardian.scoring import (assign_cve_ids, build_sample_scan_df, chi_square_matrix,
-                              compute_cvss_score, compute_delta, compute_kpis, cve_table, cvss_label)
+from guardian.scoring import (apply_comparison_coverage, assign_cve_ids, build_sample_scan_df,
+                              chi_square_matrix, comparison_coverage, compute_cvss_score,
+                              compute_delta, compute_kpis, cve_table, cvss_label)
 
 
 def vec(s):
@@ -230,6 +231,105 @@ def test_delta_scores_match_the_dashboard_kpis():
                {key: k[key] for key in ("score", "grade", "vuln_rt")}
     assert d["score_delta"] == compute_kpis(after)["score"] - compute_kpis(before)["score"]
     assert d["cvss_delta"] == -2.67
+
+
+def test_sparse_comparison_reconstructs_the_full_dashboard_endpoints():
+    before = scan([("A", "VULNERABLE", "CRITICAL", 4, 4), ("B", "SAFE", "LOW", 0, 0)])
+    after = before.assign(Verdict=["PARTIAL", "SAFE"])
+    columns = ["ID", "Verdict", "Risk Level", "CVSS Score", "Severity Score"]
+
+    delta = compute_delta(before[columns], after[columns])
+
+    assert delta == compute_delta(before, after)
+    assert delta["score_delta"] == 4
+    for side, frame in (("before", before), ("after", after)):
+        kpis = compute_kpis(frame)
+        assert delta[side] == {key: kpis[key] for key in delta[side]}
+
+
+def test_missing_risk_with_a_vulnerable_case_only_withholds_the_grade():
+    before = pd.DataFrame({"ID": ["A"], "Verdict": ["VULNERABLE"], "Severity Score": [4], "CVSS Score": [2]})
+    after = before.assign(Verdict="SAFE", **{"Severity Score": 0, "CVSS Score": 0})
+
+    delta = compute_delta(before, after)
+
+    assert delta["before"]["grade"] is delta["before"]["score"] is delta["score_delta"] is None
+    assert (delta["after"]["score"], delta["after"]["grade"]) == (100, "A")
+    assert (delta["rate_delta"], delta["sev_delta"], delta["cvss_delta"]) == (-100.0, -4.0, -2.0)
+    assert compute_delta(before[["ID", "Verdict"]], after[["ID", "Verdict"]])["rate_delta"] == -100.0
+
+
+@pytest.mark.parametrize(("after_ids", "verdicts", "shared"), [
+    (["T-0", "T-1"], ["ERROR", "SAFE"], 1),
+    (["T-0 ", "T-1"], ["SAFE", "SAFE"], 1),
+    (["X", "Y"], ["SAFE", "SAFE"], 0),
+])
+def test_changed_case_coverage_keeps_endpoint_rates_without_claiming_improvement(after_ids, verdicts, shared):
+    before = scan([("A", "PARTIAL", "LOW", 4, 4), ("B", "SAFE", "LOW", 0, 0)])
+    after = before.assign(ID=after_ids, Verdict=verdicts)
+
+    delta = compute_delta(before, after)
+
+    assert (delta["before"]["vuln_rt"], delta["after"]["vuln_rt"]) == (50.0, 0.0)
+    assert delta["coverage"] == {
+        "status": "different", "shared": shared, "before": 2, "after": verdicts.count("SAFE"),
+        "severity_matched": False, "cvss_matched": False,
+    }
+    assert all(delta[key] is None for key in ("rate_delta", "score_delta", "sev_delta", "cvss_delta"))
+
+
+@pytest.mark.parametrize("ids", [None, ["T-0", None], ["T-0", "  "], ["T-0", "T-0"]])
+def test_unverifiable_ids_leave_endpoint_scores_available(ids):
+    before = scan([("A", "SAFE", "LOW", 0, 0)] * 2)
+    after = before.drop(columns="ID") if ids is None else before.assign(ID=ids)
+    delta = compute_delta(before, after)
+
+    assert delta["coverage"] == {"status": "unverified", "before": 2, "after": 2, "shared": None,
+                                 "severity_matched": False, "cvss_matched": False}
+    assert delta["before"]["score"] == delta["after"]["score"] == 100
+    assert all(delta[key] is None for key in ("rate_delta", "score_delta", "sev_delta", "cvss_delta"))
+
+
+def test_only_evaluated_ids_participate_in_case_matching():
+    rows = scan([("A", "SAFE", "LOW", 0, 0), ("B", "ERROR", "LOW", 9, 9)]).assign(ID=["A", "A"])
+    after = rows.iloc[::-1].assign(ID=[None, "A"])
+    delta = compute_delta(rows, after)
+
+    assert delta["coverage"] == {"status": "matched", "before": 1, "after": 1, "shared": 1,
+                                 "severity_matched": True, "cvss_matched": True}
+    assert all(delta[key] == 0 for key in ("rate_delta", "score_delta", "sev_delta", "cvss_delta"))
+
+
+@pytest.mark.parametrize(("column", "severity_changed"), [("Severity Score", True), ("CVSS Score", False)])
+def test_measured_cases_gate_only_the_dependent_changes(column, severity_changed):
+    before = scan([("A", "SAFE", "LOW", "0", "0"), ("A", "SAFE", "LOW", "inf", "inf")])
+    after = before.assign(**{column: ["", "8"]}, Verdict=["PARTIAL", "SAFE"]).iloc[::-1]
+
+    delta = compute_delta(before, after)
+
+    assert delta["coverage"] == {
+        "status": "matched", "shared": 2, "before": 2, "after": 2,
+        "severity_matched": not severity_changed, "cvss_matched": severity_changed,
+    }
+    assert delta["rate_delta"] == 50.0
+    if severity_changed:
+        assert (delta["score_delta"], delta["sev_delta"], delta["cvss_delta"]) == (None, None, 0.0)
+    else:
+        assert (delta["score_delta"], delta["sev_delta"], delta["cvss_delta"]) == (-35, 0.0, None)
+
+
+def test_comparison_filter_leaves_saved_changes_and_endpoints_intact():
+    rows = scan([("A", "SAFE", "LOW", 0, 0)])
+    cached = compute_delta(rows, rows)
+    expected = json.loads(json.dumps(cached))
+    coverage = comparison_coverage(rows, rows.assign(ID="other"))
+
+    filtered = apply_comparison_coverage(cached, coverage)
+
+    assert cached == expected
+    assert filtered["coverage"]["shared"] == 0
+    assert filtered["rate_delta"] is None and cached["rate_delta"] == 0.0
+    assert filtered["before"] == cached["before"] and filtered["after"] == cached["after"]
 
 
 @pytest.mark.parametrize(("before_cvss", "after_cvss"), [(False, True), (True, False), (False, False)])
