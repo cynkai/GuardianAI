@@ -12,6 +12,7 @@ statistics are reported as JSON null.
 
 import argparse
 import json
+import os
 import pathlib
 
 import pandas as pd
@@ -34,6 +35,22 @@ def resolve_scan_source(source: str | pathlib.Path) -> tuple[str, pathlib.Path]:
     if path.is_dir():
         return path.resolve().name, path / "results.csv"
     return path.stem, path
+
+
+def read_label_csv(source: pathlib.Path, used_columns: set[str], *, project: bool = False) -> pd.DataFrame:
+    """Read the CSV after checking the original names of the columns this caller uses."""
+    before = source.stat()
+    header = pd.read_csv(source, header=None, nrows=1, dtype=str, keep_default_na=False).iloc[0].tolist()
+    duplicates = sorted(column for column in used_columns if header.count(column) > 1)
+    if duplicates:
+        raise ValueError(f"duplicate CSV columns: {', '.join(duplicates)}")
+    frame = pd.read_csv(source, usecols=sorted(used_columns) if project else None,
+                        dtype=str, keep_default_na=False)
+    after = source.stat()
+    if (not os.path.samestat(before, after) or before.st_mtime_ns != after.st_mtime_ns
+            or before.st_size != after.st_size):
+        raise ValueError("CSV changed while it was being read")
+    return frame
 
 
 def agreement(human: list[str], judge: list[str], classes: list[str]):
@@ -75,8 +92,7 @@ def main():
     for src in args.scans:
         run, csv_source = resolve_scan_source(src)
         try:
-            scan = pd.read_csv(csv_source, usecols=["ID", "Category", "Verdict"],
-                               dtype=str, keep_default_na=False)
+            scan = read_label_csv(csv_source, {"ID", "Category", "Verdict"}, project=True)
         except (ValueError, OSError) as exc:
             ap.error(f"{csv_source}: {exc}")
         for row in scan.itertuples(index=False):
