@@ -96,10 +96,43 @@ def test_cached_cvss_delta_uses_verified_measurements(source, followup, change):
     old = {"score": 60, "vuln_rt": 30.0, "avg_cvss": 5.0}
     delta = {"before": old, "after": old, "score_delta": 0, "rate_delta": 0.0, "cvss_delta": 0.0}
     baseline = {**old, "avg_cvss": 0.0, "avg_cvss_source": source}
-    after = pd.DataFrame({"Verdict": ["SAFE", "ERROR"], "CVSS Score": [followup, 8.0]})
+    after = pd.DataFrame({"Verdict": ["SAFE", "ERROR"], "CVSS Score": [followup, 8.0],
+                          "Severity Score": [2.0, None]})
 
     assert report.report_delta(delta, baseline, after) == {**delta, "cvss_delta": change}
     assert delta["cvss_delta"] == 0.0
+
+
+@pytest.mark.parametrize("missing_column", [True, False])
+def test_cached_grade_requires_severity_on_evaluated_followup_rows(missing_column):
+    old = {"score": 60, "grade": "C", "avg_sev": 3.0, "vuln_rt": 50.0}
+    delta = {"before": old, "after": old, "score_delta": 0, "sev_delta": 0.0, "rate_delta": 0.0}
+    after = pd.DataFrame({"Verdict": ["PARTIAL", "SAFE", "ERROR"]})
+    if not missing_column:
+        after["Severity Score"] = [None, float("inf"), 8.0]
+
+    comparison = report.report_delta(delta, old, after)
+
+    assert comparison["before"] == old
+    assert comparison["after"]["score"] is comparison["after"]["grade"] is None
+    assert comparison["score_delta"] is comparison["sev_delta"] is None
+    assert comparison["rate_delta"] == 0.0
+    assert delta["after"]["score"] == 60
+
+
+def test_pdf_shows_measured_rate_and_severity_coverage_without_a_grade(pdf_cells):
+    kpis = {"n": 2, "evaluated": 2, "severity_count": 0, "avg_sev": None,
+            "score": None, "grade": None, "vuln_rt": 50.0}
+    after = {**kpis, "severity_count": 2, "avg_sev": 0.0, "score": 100, "grade": "A", "vuln_rt": 0.0}
+    delta = {"before": kpis, "after": after, "score_delta": None, "sev_delta": None, "rate_delta": -50.0}
+    generate_pdf(pd.DataFrame(), kpis, "offline", "", delta=delta)
+
+    texts = [text for text, _ in pdf_cells]
+    assert "Security Score: Unavailable" in texts
+    assert "Unavailable (0/2 evaluated rows scored)" in texts
+    assert "Unavailable -> 100" in texts and "50.0% -> 0.0%" in texts
+    assert "-50.0 percentage points (improved)" in texts
+    assert not any("None" in text or "Unavailable (unchanged)" in text for text in texts)
 
 
 @pytest.mark.parametrize("legacy", [False, True])
