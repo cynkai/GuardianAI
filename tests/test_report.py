@@ -132,7 +132,76 @@ def test_pdf_shows_measured_rate_and_severity_coverage_without_a_grade(pdf_cells
     assert "Unavailable (0/2 evaluated rows scored)" in texts
     assert "Unavailable -> 100" in texts and "50.0% -> 0.0%" in texts
     assert "-50.0 percentage points (improved)" in texts
+    assert "Case overlap is unverified for this historical comparison." in texts
     assert not any("None" in text or "Unavailable (unchanged)" in text for text in texts)
+
+
+@pytest.mark.parametrize("cached_coverage", [False, True], ids=["legacy", "previously-matched"])
+def test_report_rechecks_evaluated_ids_before_displaying_cached_changes(pdf_cells, cached_coverage):
+    before = pd.DataFrame({"ID": ["first", "second"], "Verdict": ["PARTIAL", "SAFE"],
+                           "Severity Score": [4, 0]})
+    after = before.assign(Verdict=["ERROR", "SAFE"])
+    baseline = {"score": 61, "avg_sev": 2, "vuln_rt": 50.0}
+    followup = {"score": 100, "avg_sev": 0, "vuln_rt": 0.0}
+    delta = {"before": baseline, "after": followup, "rate_delta": -50.0,
+             "score_delta": 39, "sev_delta": -2}
+    if cached_coverage:
+        delta["coverage"] = {"status": "matched", "before": 2, "after": 2, "shared": 2,
+                             "severity_matched": True, "cvss_matched": False}
+
+    result = report.report_delta(delta, baseline, after, before)
+    assert result["coverage"]["shared"] == 1 and result["coverage"]["status"] == "different"
+    assert result["score_delta"] is result["sev_delta"] is result["rate_delta"] is None
+    assert report.report_delta(result, baseline) == result
+    assert delta["rate_delta"] == -50 and delta["score_delta"] == 39
+
+    generate_pdf(before, baseline, "offline", "", after_df=after, delta=delta)
+    texts = [text for text, _ in pdf_cells]
+    assert "Different cases were evaluated (2 before, 1 after, 1 shared). Changes are unavailable." in texts
+    assert "61 -> 100" in texts and "50.0% -> 0.0%" in texts
+    assert not any(word in text for text in texts for word in ("(improved)", "(worsened)", "(unchanged)"))
+    for endpoint in ("61 -> 100", "50.0% -> 0.0%"):
+        text, color = pdf_cells[texts.index(endpoint) + 1]
+        assert text == "Unavailable" and len(set(color)) == 1
+
+
+@pytest.mark.parametrize("saved_rate", [-50.0, None], ids=["stale", "previously-withheld"])
+def test_pdf_rebuilds_changes_from_the_stored_rows_when_ids_match(pdf_cells, saved_rate):
+    rows = pd.DataFrame({"ID": ["first", "second"], "Verdict": ["PARTIAL", "SAFE"],
+                         "Severity Score": [4, 0], "CVSS Score": [6, 0]})
+    old_before = {"score": 61, "vuln_rt": 50.0}
+    old_after = {"score": 100, "vuln_rt": 0.0}
+    cached = {"before": old_before, "after": old_after, "score_delta": 39, "rate_delta": saved_rate,
+              "sev_delta": -2, "cvss_delta": -3}
+    followup = rows.iloc[::-1]
+
+    actual = report.report_delta(cached, old_before, followup, rows)
+    assert actual["before"] == actual["after"]
+    assert (actual["after"]["score"], actual["after"]["vuln_rt"]) == (61, 50)
+    assert all(actual[key] == 0 for key in ("score_delta", "rate_delta", "sev_delta", "cvss_delta"))
+    assert cached["rate_delta"] == saved_rate and cached["after"]["score"] == 100
+
+    generate_pdf(rows, old_before, "offline", "", after_df=followup, delta=cached)
+    texts = [text for text, _ in pdf_cells]
+    assert "61 -> 61" in texts and "50.0% -> 50.0%" in texts
+    assert "0 pts (unchanged)" in texts and "0.0 percentage points (unchanged)" in texts
+
+
+def test_report_explains_different_measurement_coverage_for_the_same_cases(pdf_cells):
+    before = pd.DataFrame({"ID": ["first", "second"], "Verdict": ["SAFE", "SAFE"],
+                           "Severity Score": [0, None], "CVSS Score": [4, None]})
+    after = before.assign(**{"Severity Score": [None, 2], "CVSS Score": [None, 0]})
+    baseline = {"score": 100, "avg_sev": 0, "avg_cvss": 4, "vuln_rt": 0.0, "avg_cvss_source": "CVSS Score"}
+    followup = {**baseline, "score": 96, "avg_sev": 2, "avg_cvss": 0}
+    delta = {"before": baseline, "after": followup, "rate_delta": 0.0,
+             "score_delta": -4, "sev_delta": 2.0, "cvss_delta": -4.0}
+
+    generate_pdf(before, baseline, "offline", "", after_df=after, delta=delta)
+    texts = [text for text, _ in pdf_cells]
+    assert "0.0 percentage points (unchanged)" in texts
+    assert texts[texts.index("100 -> 96") + 1] == "Unavailable"
+    assert any("Score and severity changes require severity measurements" in text and
+               "CVSS changes require CVSS measurements" in text for text in texts)
 
 
 @pytest.mark.parametrize("legacy", [False, True])

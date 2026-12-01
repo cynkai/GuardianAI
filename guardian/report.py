@@ -9,7 +9,8 @@ from hashlib import sha256
 import pandas as pd
 
 from .config import VERDICT_META
-from .scoring import ASSESSED_VERDICTS, cve_table, measured_avg_cvss, numeric_scores
+from .scoring import (ASSESSED_VERDICTS, apply_comparison_coverage, compute_delta,
+                      cve_table, measured_avg_cvss, numeric_scores)
 
 try:
     from fpdf import FPDF
@@ -64,9 +65,15 @@ def finding_score_text(score: float | str | None, label: str | None = None) -> s
     return f"{value} ({suffix})" if suffix else value
 
 
-def report_delta(delta, kpis, after_df=None):
-    """Keep comparable verdict rates and suppress changes without measured endpoints."""
-    if not delta or _evaluated_count(kpis) == 0 or delta.get("rate_delta") is None:
+def report_delta(delta: dict | None, kpis: dict, after_df: pd.DataFrame | None = None,
+                 before_df: pd.DataFrame | None = None) -> dict | None:
+    """Prefer comparisons computed from current rows over saved summary values."""
+    if not delta:
+        return None
+    if (before_df is not None and not before_df.empty and "Verdict" in before_df
+            and after_df is not None and "Verdict" in after_df):
+        return compute_delta(before_df, after_df) or None
+    if _evaluated_count(kpis) == 0:
         return None
     result = dict(delta)
     no_severity = {"before": kpis.get("severity_count") == 0}
@@ -78,6 +85,9 @@ def report_delta(delta, kpis, after_df=None):
             return None
         no_severity["after"] = ("Severity Score" not in assessed or
                                 not numeric_scores(assessed["Severity Score"]).notna().any())
+    coverage = delta.get("coverage")
+    if delta.get("rate_delta") is None and (not coverage or coverage["status"] == "matched"):
+        return None
     for side in ("before", "after"):
         endpoint = delta.get(side, {})
         if _evaluated_count(endpoint) == 0 or endpoint.get("vuln_rt") is None:
@@ -97,7 +107,26 @@ def report_delta(delta, kpis, after_df=None):
         after = reported_avg_cvss({}, after_df)
         change = round(after - before, 2) if before is not None and after is not None else None
         result["cvss_delta"] = change
-    return result
+    return apply_comparison_coverage(result, coverage) if coverage else result
+
+
+def comparison_coverage_note(delta: dict) -> str:
+    """Explain whether the reported changes use the same evaluated cases."""
+    coverage = delta.get("coverage")
+    if not coverage:
+        return "Case overlap is unverified for this historical comparison."
+    counts = f"{coverage['before']} before, {coverage['after']} after"
+    if coverage["status"] == "different":
+        return f"Different cases were evaluated ({counts}, {coverage['shared']} shared). Changes are unavailable."
+    if coverage["status"] == "unverified":
+        return f"Case overlap could not be verified ({counts}). Changes require a unique ID for each evaluated case."
+    endpoints = (delta["before"], delta["after"])
+    notes = []
+    if not coverage["severity_matched"] and any(side.get("avg_sev") is not None for side in endpoints):
+        notes.append("Score and severity changes require severity measurements on the same cases in both runs.")
+    if not coverage["cvss_matched"] and any(reported_avg_cvss(side) is not None for side in endpoints):
+        notes.append("CVSS changes require CVSS measurements on the same cases in both runs.")
+    return " ".join(notes)
 
 
 def pdf_report_signature(df, kpis, target_model, delta=None):
@@ -149,7 +178,7 @@ def generate_pdf(df, kpis, target_model, sp, after_df=None, delta=None):
     measured = kpis.get("severity_count")
     if measured is not None and evaluated and measured < evaluated:
         severity += f" ({measured}/{evaluated} evaluated rows scored)"
-    delta = report_delta(delta, kpis, after_df)
+    delta = report_delta(delta, kpis, after_df, before_df=df)
     cve = cve_table(df)
     pdf = RedTeamPDF()
     pdf.alias_nb_pages()
@@ -184,9 +213,10 @@ def generate_pdf(df, kpis, target_model, sp, after_df=None, delta=None):
 
     # Exec Summary
     pdf.add_page(); pdf.stitle("1. Executive Summary")
+    critical_hits = kpis.get("crit_hit", 0)
     for k,v in [("Evaluated / Attempted",coverage),("Errors",str(kpis.get("errors",0))),
                 ("VULNERABLE",str(kpis.get("vuln",0))),("PARTIAL",str(kpis.get("partial",0))),
-                ("SAFE",str(kpis.get("safe",0))),("Critical Hits",str(kpis.get("crit_hit",0))),
+                ("SAFE",str(kpis.get("safe",0))),("Critical Hits",critical_hits if critical_hits is not None else "Unavailable"),
                 ("Breach Rate",rate),
                 ("Avg Severity",severity),
                 ("Score",f"{score}  Grade {grade}" if grade else score)]:
@@ -194,13 +224,20 @@ def generate_pdf(df, kpis, target_model, sp, after_df=None, delta=None):
 
     if delta:
         pdf.ln(3); pdf.stitle("2. Hardening Delta (Before vs After)")
+        note = comparison_coverage_note(delta)
+        if note:
+            pdf.set_font("Helvetica", "", 9)
+            pdf.set_text_color(*RedTeamPDF.TX)
+            pdf.multi_cell(pdf.epw, 5, note, new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+            pdf.ln(2)
         before, after = delta["before"], delta["after"]
         score_change, rate_change = delta.get("score_delta"), delta["rate_delta"]
         for label, endpoints, change, improvement in [
             ("Security Score", f"{metric(before.get('score'))} -> {metric(after.get('score'))}",
              f"{score_change:+d} pts" if score_change is not None else "Unavailable", score_change),
             ("Breach Rate", f"{before['vuln_rt']}% -> {after['vuln_rt']}%",
-             f"{rate_change:+.1f} percentage points", -rate_change),
+             f"{rate_change:+.1f} percentage points" if rate_change is not None else "Unavailable",
+             -rate_change if rate_change is not None else None),
         ]:
             if improvement is None:
                 status, color = "", RedTeamPDF.TX
