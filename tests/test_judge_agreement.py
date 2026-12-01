@@ -138,6 +138,31 @@ def test_published_run_directories_reproduce_committed_agreement(tmp_path: Path)
         (reference / "agreement.json").read_text())
 
 
+@pytest.mark.parametrize(("document", "repeated_key"), [
+    ('{"labels":{"sample:T-0":"PARTIAL","sample:T-0":"SAFE"}}', "sample:T-0"),
+    (r'{"labels":{"sample:T-0":"SAFE","sample:\u0054-0":"SAFE"}}', "sample:T-0"),
+    ('{"labels":{"sample:T-0":"PARTIAL"},"labels":{"sample:T-0":"SAFE"}}', "labels"),
+])
+def test_duplicate_json_keys_preserve_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    document: str, repeated_key: str,
+) -> None:
+    command = prepare_cli(tmp_path, [("SAFE", "SAFE")])
+    labels = tmp_path / "labels.json"
+    labels.write_text(document, encoding="utf-8")
+    report = tmp_path / "report" / "agreement.json"
+    report.parent.mkdir()
+    report.write_bytes(b'{"prior":true}\n')
+
+    with pytest.raises(SystemExit) as failure:
+        run_main(command, monkeypatch)
+
+    assert failure.value.code == 2
+    diagnostic = capsys.readouterr().err
+    assert str(labels) in diagnostic and f"duplicate JSON key {repeated_key!r}" in diagnostic
+    assert report.read_bytes() == b'{"prior":true}\n'
+
+
 def test_mixed_scan_inputs_keep_distinct_run_keys(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     run = tmp_path / "published.v1"
     run.mkdir()

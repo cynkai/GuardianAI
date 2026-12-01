@@ -19,6 +19,15 @@ import pandas as pd
 VERDICTS = ["VULNERABLE", "PARTIAL", "SAFE"]
 
 
+def _unique_json_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    fields = {}
+    for key, value in pairs:
+        if key in fields:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        fields[key] = value
+    return fields
+
+
 def resolve_scan_source(source: str | pathlib.Path) -> tuple[str, pathlib.Path]:
     """Use a run directory's resolved name or an explicit CSV's filename stem."""
     path = pathlib.Path(source)
@@ -49,7 +58,8 @@ def main():
     args = ap.parse_args()
 
     try:
-        document = json.loads(pathlib.Path(args.labels).read_text(encoding="utf-8"))
+        document = json.loads(pathlib.Path(args.labels).read_text(encoding="utf-8"),
+                              object_pairs_hook=_unique_json_keys)
     except (ValueError, OSError) as exc:
         ap.error(f"{args.labels}: {exc}")
     if not isinstance(document, dict) or not isinstance(document.get("labels"), dict):
