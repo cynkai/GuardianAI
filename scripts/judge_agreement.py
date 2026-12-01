@@ -11,14 +11,15 @@ statistics are reported as JSON null.
 """
 
 import argparse
-import errno
 import json
 import os
 import pathlib
-import stat
-import tempfile
+import sys
 
 import pandas as pd
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from _output import write_output  # noqa: E402
 
 VERDICTS = ["VULNERABLE", "PARTIAL", "SAFE"]
 
@@ -67,29 +68,6 @@ def agreement(human: list[str], judge: list[str], classes: list[str]):
         "agreement": round(matches / n, 3) if n else None,
         "cohen_kappa": round((matches * n - chance_pairs) / denominator, 3) if denominator else None,
     }
-
-
-def _write_report(path: pathlib.Path, text: str, inputs: list[pathlib.Path]) -> None:
-    """Replace a completed report atomically and preserve existing file mode bits."""
-    destination = path.resolve()
-    previous_mode = None
-    if destination.exists():
-        for source in inputs:
-            if destination.samefile(source):
-                raise ValueError(f"output would overwrite input {source}")
-        mode = destination.stat().st_mode
-        if not stat.S_ISREG(mode):
-            raise ValueError("output must be a regular file")
-        previous_mode = stat.S_IMODE(mode)
-        if not os.access(destination, os.W_OK):
-            raise PermissionError(errno.EACCES, "Permission denied", str(destination))
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".agreement-", dir=destination.parent) as staging:
-        temporary = pathlib.Path(staging) / destination.name
-        temporary.write_text(text, encoding="utf-8")
-        if previous_mode is not None:
-            temporary.chmod(previous_mode)
-        temporary.replace(destination)
 
 
 def main():
@@ -155,9 +133,10 @@ def main():
     }
     report = pathlib.Path(args.out) / "agreement.json"
     try:
-        _write_report(report, json.dumps(result, indent=2, allow_nan=False) + "\n", input_paths)
+        report.parent.mkdir(parents=True, exist_ok=True)
+        write_output(report, json.dumps(result, indent=2, allow_nan=False) + "\n", input_paths)
     except (OSError, ValueError, RuntimeError) as exc:
-        ap.error(f"{report}: {exc}")
+        ap.error(str(exc))
     print(json.dumps(summary, indent=2, allow_nan=False))
 
 
