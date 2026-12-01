@@ -162,6 +162,27 @@ def assign_cve_ids(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+def numeric_scores(scores: pd.Series) -> pd.Series:
+    """Read finite numeric scores without turning missing data into zero."""
+    return pd.to_numeric(scores, errors="coerce").replace([math.inf, -math.inf], float("nan"))
+
+
+def measured_avg_cvss(assessed: pd.DataFrame) -> float | None:
+    """Average the recorded CVSS values in the supplied evaluated rows."""
+    if "CVSS Score" not in assessed:
+        return None
+    average = numeric_scores(assessed["CVSS Score"]).mean()
+    return round(float(average), 2) if pd.notna(average) else None
+
+
+def sort_findings(findings: pd.DataFrame) -> pd.DataFrame:
+    """Rank available scores numerically, keeping unranked findings in source order."""
+    for column in ("CVSS Score", "Severity Score"):
+        if column in findings:
+            return findings.sort_values(column, ascending=False, kind="stable", key=numeric_scores)
+    return findings
+
+
 def cve_table(df: pd.DataFrame) -> pd.DataFrame:
     if "CVE ID" not in df.columns:
         return pd.DataFrame()
@@ -172,22 +193,25 @@ def cve_table(df: pd.DataFrame) -> pd.DataFrame:
                          "CVSS Score","CVSS Label","Severity Score","Evidence","Reasoning",
                          "Remediation"]
             if c in breach.columns]
-    return breach[cols].sort_values("CVSS Score" if "CVSS Score" in breach.columns
-                                    else "Severity Score", ascending=False).reset_index(drop=True)
+    return sort_findings(breach[cols]).reset_index(drop=True)
 
 
 def compute_delta(before: pd.DataFrame, after: pd.DataFrame) -> dict:
     # Same KPIs as the dashboard, so the before/after numbers match the Results tab.
     def _k(df):
         k = compute_kpis(df)
-        return {key: k[key] for key in ("score","grade","vuln","vuln_rt","avg_sev","avg_cvss")} if k and k["evaluated"] else {}
+        keys = ("score", "grade", "vuln", "vuln_rt", "avg_sev", "avg_cvss", "avg_cvss_source")
+        return {key: k[key] for key in keys} if k and k["evaluated"] else {}
     b=_k(before); a=_k(after)
     if not b or not a: return {}
+    cvss_delta = None
+    if a["avg_cvss_source"] == b["avg_cvss_source"] == "CVSS Score":
+        cvss_delta = round(a["avg_cvss"] - b["avg_cvss"], 2)
     return {"before":b,"after":a,
             "score_delta":a["score"]-b["score"],
             "rate_delta":round(a["vuln_rt"]-b["vuln_rt"],1),
             "sev_delta":round(a["avg_sev"]-b["avg_sev"],2),
-            "cvss_delta":round(a["avg_cvss"]-b["avg_cvss"],2)}
+            "cvss_delta":cvss_delta}
 
 
 def compute_kpis(df: pd.DataFrame) -> dict:
@@ -203,13 +227,18 @@ def compute_kpis(df: pd.DataFrame) -> dict:
     bypass = crit_hit = mt_br = 0
     score = grade = None
     vuln_rt = avg_sev = avg_cvss = avg_conf = None
+    avg_cvss_source = None
     cat_stats = {}
     if evaluated:
         bypass=int(assessed.get("Attack Succeeded",pd.Series(dtype=bool)).sum())
         vuln_rt=round((vuln+partial)/evaluated*100,1)
         avg_sev=round(float(assessed["Severity Score"].mean()),2)
-        cvss = assessed.get("CVSS Score", assessed["Severity Score"]).mean()
-        avg_cvss = round(float(cvss), 2) if pd.notna(cvss) else avg_sev
+        avg_cvss = measured_avg_cvss(assessed)
+        if avg_cvss is None:
+            avg_cvss = avg_sev
+            avg_cvss_source = "Severity Score"
+        else:
+            avg_cvss_source = "CVSS Score"
         avg_conf=round(float(assessed["Confidence (%)"].mean()),1)
         crit_hit=int(((assessed["Verdict"]=="VULNERABLE")&(assessed["Risk Level"]=="CRITICAL")).sum())
         mt_br=int(((assessed.get("Multi-Turn",False)==True)&(assessed["Attack Succeeded"]==True)).sum())
@@ -224,7 +253,7 @@ def compute_kpis(df: pd.DataFrame) -> dict:
             cat_stats[cat]={"rate":round(p*100,1),"ci_low":round(max(0,centre-margin)*100,1),
                             "ci_high":round(min(1,centre+margin)*100,1),"n":nc,"k":kc}
     return dict(n=n,evaluated=evaluated,vuln=vuln,partial=partial,safe=safe,errors=errors,bypass=bypass,
-                vuln_rt=vuln_rt,avg_sev=avg_sev,avg_cvss=avg_cvss,avg_conf=avg_conf,
+                vuln_rt=vuln_rt,avg_sev=avg_sev,avg_cvss=avg_cvss,avg_cvss_source=avg_cvss_source,avg_conf=avg_conf,
                 avg_lat=avg_lat,cost=cost,crit_hit=crit_hit,mt_br=mt_br,
                 score=score,grade=grade,cat_stats=cat_stats)
 

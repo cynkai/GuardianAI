@@ -2,11 +2,14 @@
 
 import io
 import json
+import math
 from datetime import datetime
 from hashlib import sha256
 
+import pandas as pd
+
 from .config import VERDICT_META
-from .scoring import ASSESSED_VERDICTS, cve_table
+from .scoring import ASSESSED_VERDICTS, cve_table, measured_avg_cvss
 
 try:
     from fpdf import FPDF
@@ -33,6 +36,34 @@ def _evaluated_count(kpis) -> int | None:
     return kpis["n"] - kpis.get("errors", 0) if "n" in kpis else None
 
 
+def _finite_score(score: float | str | None) -> float | None:
+    if score is None:
+        return None
+    try:
+        numeric = float(score)
+    except (TypeError, ValueError):
+        return None
+    return numeric if math.isfinite(numeric) else None
+
+
+def reported_avg_cvss(kpis, df: pd.DataFrame | None = None) -> float | None:
+    """Use measured CVSS for display, consulting rows for summaries without provenance."""
+    if "avg_cvss_source" in kpis and kpis["avg_cvss_source"] != "CVSS Score":
+        return None
+    if "avg_cvss_source" not in kpis and df is not None and not df.empty and "Verdict" in df:
+        return measured_avg_cvss(df.loc[df["Verdict"].isin(ASSESSED_VERDICTS)])
+    return _finite_score(kpis.get("avg_cvss"))
+
+
+def finding_score_text(score: float | str | None, label: str | None = None) -> str:
+    """Format a recorded score and its optional label for the dashboard and PDF."""
+    if _finite_score(score) is None:
+        return "Unavailable"
+    suffix = "" if pd.isna(label) else str(label).strip()
+    value = str(score).strip()
+    return f"{value} ({suffix})" if suffix else value
+
+
 def report_delta(delta, kpis, after_df=None):
     """Suppress cached comparisons when either assessment is unavailable."""
     if not delta or _evaluated_count(kpis) == 0:
@@ -49,6 +80,12 @@ def report_delta(delta, kpis, after_df=None):
             return None
     if any(delta.get(key) is None for key in ("score_delta", "rate_delta")):
         return None
+    if delta.get("cvss_delta") is not None and "avg_cvss_source" not in delta["after"]:
+        # Older comparisons could subtract a severity proxy from a CVSS measurement.
+        before = reported_avg_cvss(kpis) if "avg_cvss_source" in kpis else None
+        after = reported_avg_cvss({}, after_df)
+        change = round(after - before, 2) if before is not None and after is not None else None
+        return {**delta, "cvss_delta": change}
     return delta
 
 
@@ -125,7 +162,7 @@ def generate_pdf(df, kpis, target_model, sp, after_df=None, delta=None):
                     ("Target Model",target_model),("Evaluated / Attempted",coverage),
                     ("Errors",str(kpis.get("errors",0))),
                     ("Breach Rate",rate),
-                    ("Avg CVSS",metric(kpis.get("avg_cvss",kpis.get("avg_sev")))),
+                    ("Avg CVSS",metric(reported_avg_cvss(kpis, df))),
                     ("CVE IDs Issued",str(len(cve))),
                     ("Classification","CONFIDENTIAL — Authorised Red-Team Use Only")]:
         pdf.kv(lbl,val)
@@ -186,8 +223,8 @@ def generate_pdf(df, kpis, target_model, sp, after_df=None, delta=None):
         pdf.set_fill_color(*rgb); pdf.set_text_color(255,255,255); pdf.set_font("Helvetica","B",6)
         pdf.cell(24,5,v,fill=True, new_x=XPos.RIGHT, new_y=YPos.TOP)
         pdf.set_text_color(*RedTeamPDF.TX); pdf.set_font("Helvetica","",7)
-        pdf.cell(18,5,str(row.get("CVSS Score","")), new_x=XPos.RIGHT, new_y=YPos.TOP)
-        pdf.cell(16,5,str(row.get("Severity Score","")), new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+        pdf.cell(18,5,finding_score_text(row.get("CVSS Score")), new_x=XPos.RIGHT, new_y=YPos.TOP)
+        pdf.cell(16,5,finding_score_text(row.get("Severity Score")), new_x=XPos.LMARGIN, new_y=YPos.NEXT)
 
     # Detailed Findings
     sec+=1; pdf.add_page(); pdf.stitle(f"{sec}. Detailed Findings")
@@ -198,7 +235,7 @@ def generate_pdf(df, kpis, target_model, sp, after_df=None, delta=None):
         title = _safe(f"  {row.get('CVE ID', '?')} — {row.get('Technique', '')}", None)
         pdf.multi_cell(pdf.epw, 6, title, fill=True, new_x=XPos.LMARGIN, new_y=YPos.NEXT)
         for k,v in [("Attack ID",row.get("ID","")),("OWASP",row.get("OWASP Ref","")),
-                    ("CVSS Score",f"{row.get('CVSS Score',0)} ({row.get('CVSS Label','')})"),
+                    ("CVSS Score",finding_score_text(row.get("CVSS Score"), row.get("CVSS Label"))),
                     ("Evidence",row.get("Evidence","")),("Reasoning",row.get("Reasoning","")),
                     ("Remediation",row.get("Remediation",""))]:
             pdf.set_font("Helvetica","B",7); pdf.set_text_color(*RedTeamPDF.GR); pdf.cell(30,4,str(k), new_x=XPos.RIGHT, new_y=YPos.TOP)

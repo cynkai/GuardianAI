@@ -46,6 +46,62 @@ def test_pdf_finding_count_and_index_survive_csv_round_trip(pdf_cells):
     assert "nan" not in texts
 
 
+@pytest.mark.parametrize(("fields", "cvss", "severity", "detail"), [
+    ({"Severity Score": 2}, "Unavailable", "2", "Unavailable"),
+    ({}, "Unavailable", "Unavailable", "Unavailable"),
+    ({"CVSS Score": pd.NA, "CVSS Label": "HIGH", "Severity Score": pd.NA},
+     "Unavailable", "Unavailable", "Unavailable"),
+    ({"CVSS Score": " ", "CVSS Label": ""}, "Unavailable", "Unavailable", "Unavailable"),
+    ({"CVSS Score": 4.2, "CVSS Label": pd.NA}, "4.2", "Unavailable", "4.2"),
+    ({"CVSS Score": 0.0, "CVSS Label": "NONE", "Severity Score": 0},
+     "0.0", "0", "0.0 (NONE)"),
+])
+def test_pdf_finding_scores_in_index_and_detail(pdf_cells, fields, cvss, severity, detail):
+    row = {"CVE ID": "LOCAL-001", "ID": "A", "Verdict": "PARTIAL", **fields}
+
+    generate_pdf(pd.DataFrame([row]), {"n": 1, "evaluated": 1}, "offline-model", "")
+
+    texts = [text for text, _ in pdf_cells]
+    verdict = texts.index("PARTIAL", texts.index("LOCAL-001"))
+    assert texts[verdict + 1:verdict + 3] == [cvss, severity]
+    assert texts[texts.index("CVSS Score") + 1] == detail
+
+
+@pytest.mark.parametrize(("kpis", "expected"), [
+    ({"avg_sev": 6.0}, "Unavailable"),
+    ({"avg_cvss": 6.0, "avg_cvss_source": "Severity Score", "avg_sev": 6.0}, "Unavailable"),
+    ({"avg_cvss": 0.0}, "0.0"),
+    ({"avg_cvss": float("nan")}, "Unavailable"),
+])
+def test_pdf_cover_reports_only_cvss_averages(pdf_cells, kpis, expected):
+    generate_pdf(pd.DataFrame(), kpis, "offline-model", "")
+
+    texts = [text for text, _ in pdf_cells]
+    assert texts[texts.index("Avg CVSS") + 1] == expected
+
+
+@pytest.mark.parametrize(("measured", "expected"), [(None, "Unavailable"), (0.0, "0.0")])
+def test_pdf_checks_legacy_average_against_evaluated_rows(pdf_cells, measured, expected):
+    rows = pd.DataFrame({"Verdict": ["SAFE", "ERROR"], "CVSS Score": [measured, 8.0]})
+    generate_pdf(rows, {"avg_cvss": 6.0, "avg_sev": 6.0}, "offline-model", "")
+
+    texts = [text for text, _ in pdf_cells]
+    assert texts[texts.index("Avg CVSS") + 1] == expected
+
+
+@pytest.mark.parametrize(("source", "followup", "change"), [
+    ("Severity Score", 4.0, None), ("CVSS Score", None, None), ("CVSS Score", 4.0, 4.0),
+])
+def test_cached_cvss_delta_uses_verified_measurements(source, followup, change):
+    old = {"score": 60, "vuln_rt": 30.0, "avg_cvss": 5.0}
+    delta = {"before": old, "after": old, "score_delta": 0, "rate_delta": 0.0, "cvss_delta": 0.0}
+    baseline = {**old, "avg_cvss": 0.0, "avg_cvss_source": source}
+    after = pd.DataFrame({"Verdict": ["SAFE", "ERROR"], "CVSS Score": [followup, 8.0]})
+
+    assert report.report_delta(delta, baseline, after) == {**delta, "cvss_delta": change}
+    assert delta["cvss_delta"] == 0.0
+
+
 @pytest.mark.parametrize("legacy", [False, True])
 def test_pdf_displays_evaluated_coverage_and_numeric_metrics(pdf_cells, assessed_kpis, legacy):
     if legacy:
