@@ -117,6 +117,7 @@ tests/              pytest suite (no API calls)
 
 ```bash
 pip install -r requirements-dev.txt
+python -m playwright install chromium --only-shell
 python -m pytest
 ```
 

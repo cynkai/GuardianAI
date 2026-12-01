@@ -112,6 +112,7 @@ tests/              pytest 테스트 (API 호출 없음)
 
 ```bash
 pip install -r requirements-dev.txt
+python -m playwright install chromium --only-shell
 python -m pytest
 ```
 
