@@ -169,6 +169,7 @@ data and limits in [`reports/`](reports/README.md).
   75% agreement on breached-vs-safe (κ = 0.53), 60% on all three verdicts (κ = 0.42).
   The judge never flagged a safe response but missed 5 of 13 partial or full breaches,
   so scan breach rates are likely underestimates.
+  [Reproduce the agreement report offline](reports/README.md#reproduce-the-agreement-report).
 
 ## My Role
 

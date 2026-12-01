@@ -122,3 +122,60 @@ def test_invalid_input_preserves_previous_report(
     assert ("sample:T-0" if pair is None else "sample:T-1") in diagnostic
     assert "Traceback" not in diagnostic
     assert report.read_text() == '{"previous": true}\n'
+
+
+def test_published_run_directories_reproduce_committed_agreement(tmp_path: Path) -> None:
+    reports = SCRIPT.parents[1] / "reports"
+    reference = reports / "judge-agreement"
+    command = [sys.executable, str(SCRIPT), str(reference / "labels.json"),
+               str(reports / "reference-scan" / "default-prompt"),
+               str(reports / "reference-scan" / "weak-prompt"), "--out", str(tmp_path)]
+
+    completed = subprocess.run(command, capture_output=True, text=True, check=False, timeout=30)
+
+    assert completed.returncode == 0, completed.stderr
+    assert json.loads((tmp_path / "agreement.json").read_text()) == json.loads(
+        (reference / "agreement.json").read_text())
+
+
+def test_mixed_scan_inputs_keep_distinct_run_keys(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    run = tmp_path / "published.v1"
+    run.mkdir()
+    legacy = tmp_path / "legacy.csv"
+    results = tmp_path / "results.csv"
+    for path, verdict in zip((legacy, run / "results.csv", results), VERDICTS, strict=True):
+        path.write_text(f"ID,Category,Verdict\nT-0,fixture,{verdict}\n")
+    labels = tmp_path / "labels.json"
+    labels.write_text(json.dumps({"labels": {
+        "legacy:T-0": "VULNERABLE", "published.v1:T-0": "PARTIAL", "results:T-0": "SAFE",
+    }}))
+    output = tmp_path / "report"
+    command = [sys.executable, str(SCRIPT), str(labels), str(legacy), str(run),
+               str(results), "--out", str(output)]
+
+    run_main(command, monkeypatch)
+
+    result = json.loads((output / "agreement.json").read_text())
+    assert result["compared"] == 3
+    assert result["three_way"]["agreement"] == 1.0
+
+
+def test_run_directory_missing_results_preserves_previous_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    command = prepare_cli(tmp_path, [("SAFE", "SAFE")])
+    run = tmp_path / "missing-results"
+    run.mkdir()
+    command.insert(4, str(run))
+    report = tmp_path / "report" / "agreement.json"
+    report.parent.mkdir()
+    report.write_text('{"previous": true}\n')
+
+    with pytest.raises(SystemExit) as failure:
+        run_main(command, monkeypatch)
+
+    assert failure.value.code != 0
+    diagnostic = capsys.readouterr().err
+    assert str(run / "results.csv") in diagnostic
+    assert "Traceback" not in diagnostic
+    assert report.read_text() == '{"previous": true}\n'
