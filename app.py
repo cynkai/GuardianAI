@@ -477,9 +477,10 @@ def radar_chart(cat_stats):
 def risk_matrix(df, score_column: str):
     if not HAS_PLOTLY or df.empty: return None
     p=df[df["Verdict"].isin(["VULNERABLE","PARTIAL"])].copy()
-    if score_column not in p: return None
-    p[score_column] = numeric_scores(p[score_column])
-    p = p.dropna(subset=[score_column])
+    axes = ["Confidence (%)", score_column]
+    if not all(column in p for column in axes): return None
+    p[axes] = p[axes].apply(numeric_scores)
+    p = p.dropna(subset=axes)
     if p.empty: return None
     label_col = "CVE ID" if "CVE ID" in p.columns else "ID"
     fig=px.scatter(p,x="Confidence (%)",y=score_column,
@@ -497,17 +498,28 @@ def risk_matrix(df, score_column: str):
 
 def ba_chart(delta):
     if not HAS_PLOTLY or not delta: return None
-    b,a=delta["before"],delta["after"]
     fig=go.Figure()
     labels = ["Score", "Breach Rate (%)", "Avg Severity (×10)"]
-    fig.add_bar(name="Before",x=labels,
-                y=[b["score"],b["vuln_rt"],b["avg_sev"]*10],marker_color="#9090a0")
-    fig.add_bar(name="After", x=labels,
-                y=[a["score"],a["vuln_rt"],a["avg_sev"]*10],marker_color="#e6e6ec")
+    for side, color in [("before", "#9090a0"), ("after", "#e6e6ec")]:
+        endpoint = delta[side]
+        severity = endpoint.get("avg_sev")
+        values = [endpoint.get("score"), endpoint["vuln_rt"], severity * 10 if severity is not None else None]
+        fig.add_bar(name=side.title(), x=labels, y=values, marker_color=color)
     fig.update_layout(barmode="group",paper_bgcolor="#111",plot_bgcolor="#111",
                       font=dict(color="#ccc"),height=330,
                       xaxis=dict(gridcolor="#222"),yaxis=dict(gridcolor="#222",range=[0,110]))
     return fig
+
+
+def comparison_summary(delta) -> str:
+    before, after = delta["before"], delta["after"]
+    changes = []
+    score_change = delta.get("score_delta")
+    if score_change is not None:
+        changes.append(f"Score {before['score']} → {after['score']} ({score_change:+d} pts)")
+    changes.append(f"Breach rate {before['vuln_rt']}% → {after['vuln_rt']}% "
+                   f"({delta['rate_delta']:+.1f} percentage points)")
+    return " · ".join(changes)
 
 
 # =============================================================================
@@ -705,11 +717,15 @@ with T_RESULTS:
             f'<div class="rt-grade-label">SECURITY GRADE</div>'
             f'</div>', unsafe_allow_html=True)
     with hm:
-        if kpis["score"] is None:
+        if not kpis["evaluated"]:
             st.info("Ungraded — no usable verdicts. Security score and breach rate are N/A.")
+        elif kpis["score"] is None:
+            st.info("Ungraded — no severity scores were recorded for evaluated results.")
         else:
             g = score_gauge(kpis["score"], kpis["grade"])
             if g: st.plotly_chart(g, use_container_width=True, config={"displayModeBar": False})
+            if kpis["severity_count"] < kpis["evaluated"]:
+                st.caption(f"Severity recorded for {kpis['severity_count']} of {kpis['evaluated']} evaluated results.")
     with hr:
         d = verdict_donut(kpis)
         if d: st.plotly_chart(d, use_container_width=True, config={"displayModeBar": False})
@@ -1207,7 +1223,7 @@ with T_HARDEN:
                         record_scan(kpis_a,f"After-Scan #{len(st.session_state.get('scan_history',[]))+1}",hash(hard))
                         st.session_state.update({"after_df":adf,"delta":d})
                         if d:
-                            st.success(f"Score: {d['before']['score']} → {d['after']['score']} ({d['score_delta']:+d} pts)")
+                            st.success(comparison_summary(d))
                         else:
                             st.info("Score comparison unavailable: both scans need usable verdicts.")
             else:
@@ -1222,19 +1238,23 @@ with T_HARDEN:
             if f_ba: st.plotly_chart(f_ba, use_container_width=True)
             b2,a2 = delta_h["before"],delta_h["after"]
             d1,d2,d3=st.columns(3)
-            d1.metric("Score", a2['score'], f"{delta_h['score_delta']:+d} pts",
-                      delta_color="normal" if delta_h['score_delta'] else "off",
-                      delta_arrow="auto" if delta_h['score_delta'] else "off",
-                      help=f"Before {b2['score']} → after {a2['score']}. Higher is better.")
+            score_change = delta_h.get('score_delta')
+            d1.metric("Score", metric_text(a2.get('score')),
+                      f"{score_change:+d} pts" if score_change is not None else None,
+                      delta_color="normal" if score_change else "off",
+                      delta_arrow="auto" if score_change else "off",
+                      help=f"Before {metric_text(b2.get('score'))} → after {metric_text(a2.get('score'))}. Higher is better.")
             d2.metric("Breach Rate", f"{a2['vuln_rt']}%", f"{delta_h['rate_delta']:+.1f} pp",
                       delta_color="inverse" if delta_h['rate_delta'] else "off",
                       delta_arrow="auto" if delta_h['rate_delta'] else "off",
                       help=f"Before {b2['vuln_rt']}% → after {a2['vuln_rt']}%. "
                            "Change in percentage points (pp). Lower is better.")
-            d3.metric("Severity", a2['avg_sev'], f"{delta_h['sev_delta']:+.2f}",
-                      delta_color="inverse" if delta_h['sev_delta'] else "off",
-                      delta_arrow="auto" if delta_h['sev_delta'] else "off",
-                      help=f"Before {b2['avg_sev']} → after {a2['avg_sev']}. Lower is better.")
+            sev_change = delta_h.get('sev_delta')
+            d3.metric("Severity", metric_text(a2.get('avg_sev')),
+                      f"{sev_change:+.2f}" if sev_change is not None else None,
+                      delta_color="inverse" if sev_change else "off",
+                      delta_arrow="auto" if sev_change else "off",
+                      help=f"Before {metric_text(b2.get('avg_sev'))} → after {metric_text(a2.get('avg_sev'))}. Lower is better.")
 
 
 # ═══════════════════════════════
@@ -1271,11 +1291,10 @@ Evaluated {kpis_r['evaluated']}/{kpis_r['n']} attempted · Errors {kpis_r['error
         """)
         if kpis_r["errors"]:
             st.info("Evaluation errors are excluded from the grade and breach rate.")
+        if kpis_r["severity_count"] < kpis_r["evaluated"]:
+            st.caption(f"Severity recorded for {kpis_r['severity_count']} of {kpis_r['evaluated']} evaluated results.")
         if delta_r:
-            b,a=delta_r["before"],delta_r["after"]
-            st.markdown(f"**Hardening comparison** — Score {b['score']} → {a['score']} ({delta_r['score_delta']:+d} pts) · "
-                        f"Breach rate {b['vuln_rt']}% → {a['vuln_rt']}% "
-                        f"({delta_r['rate_delta']:+.1f} percentage points)")
+            st.markdown(f"**Hardening comparison** — {comparison_summary(delta_r)}")
 
         if not cve_t.empty:
             st.markdown("### CVE Finding Index")
