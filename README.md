@@ -51,6 +51,9 @@ workflow for exactly that.
 - **Reproducibility & statistics** — N-repeat consistency checks, Wilson intervals,
   chi-square tests and Cramér's V across categories.
 - **Reporting** — exportable CSV / JSON / PDF executive reports. CSV neutralizes formula-like text for spreadsheet viewing and preserves numeric scores.
+  Reports count attempted and evaluated tests separately. Only evaluated verdicts contribute
+  to the breach rate and grade. If every evaluation fails, the JSON summary uses `null`
+  for the score and grade, and the CSV keeps the error rows.
 
 ## Architecture
 

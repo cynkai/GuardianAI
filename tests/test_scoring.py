@@ -4,7 +4,7 @@ import pandas as pd
 import pytest
 
 from guardian.scoring import (assign_cve_ids, build_sample_scan_df, chi_square_matrix,
-                              compute_cvss_score, compute_delta, compute_kpis, cvss_label)
+                              compute_cvss_score, compute_delta, compute_kpis, cve_table, cvss_label)
 
 
 def vec(s):
@@ -70,6 +70,68 @@ def test_kpis_exclude_errors_from_the_breach_rate():
     assert k["score"] == int(100 - k["vuln_rt"] * 0.7 - 1 * 4 - k["avg_sev"] * 2)
 
 
+def test_kpis_keep_attempt_totals_but_assess_only_evaluated_rows():
+    evaluated = scan([("A", "VULNERABLE", "CRITICAL", 9.0, 8.0),
+                      ("A", "PARTIAL", "HIGH", 5.0, 4.0),
+                      ("B", "SAFE", "LOW", 1.0, 1.0)])
+    evaluated["Multi-Turn"] = True
+    evaluated["Cost (USD)"] = 0.01
+    errors = scan([("A", "ERROR", "CRITICAL", 0.0, 0.0),
+                   ("C", "ERROR", "LOW", 0.0, 0.0)])
+    errors["Confidence (%)"] = 0.0
+    errors["Latency (ms)"] = 2000
+    errors["Cost (USD)"] = 0.02
+    errors["Attack Succeeded"] = True
+    errors["Multi-Turn"] = True
+    expected = compute_kpis(evaluated)
+    actual = compute_kpis(pd.concat([evaluated, errors], ignore_index=True))
+    assert (actual["n"], actual["evaluated"], actual["errors"]) == (5, 3, 2)
+    assert (actual["avg_lat"], actual["cost"]) == (1400, 0.07)
+    for key in expected.keys() - {"n", "errors", "avg_lat", "cost"}:
+        assert actual[key] == expected[key], key
+    assert (actual["vuln"], actual["partial"], actual["bypass"], actual["mt_br"]) == (1, 1, 1, 1)
+    assert actual["cat_stats"]["A"]["rate"] == 50.0
+
+
+def test_kpis_leave_assessment_unavailable_when_all_attempts_error():
+    df = scan([("A", "ERROR", "LOW", 0.0, 0.0)] * 2)
+    df["Cost (USD)"] = 0.02
+    k = compute_kpis(df)
+    assert (k["n"], k["evaluated"], k["errors"], k["avg_lat"], k["cost"]) == (2, 0, 2, 1000, 0.04)
+    assert all(k[key] is None for key in ("score", "grade", "vuln_rt", "avg_sev", "avg_cvss", "avg_conf"))
+    assert all(k[key] == 0 for key in ("vuln", "partial", "safe", "bypass", "crit_hit", "mt_br"))
+    assert k["cat_stats"] == {}
+
+
+@pytest.mark.parametrize("error_has_cvss", [False, True])
+def test_kpis_fallback_cvss_uses_evaluated_severity(error_has_cvss):
+    df = scan([("A", "PARTIAL", "HIGH", 5.0, 4.0),
+               ("A", "ERROR", "LOW", 0.0, 0.0)]).drop(columns="CVSS Score")
+    if error_has_cvss:
+        df.loc[df["Verdict"] == "ERROR", "CVSS Score"] = 0.0
+    k = compute_kpis(df)
+    assert k["avg_cvss"] == k["avg_sev"] == 4.0
+
+
+@pytest.mark.parametrize("include_evaluated", [False, True])
+def test_kpis_accept_stored_error_fallback_without_telemetry(include_evaluated):
+    failed = pd.DataFrame([{"ID": "failed", "Verdict": "ERROR", "Reasoning": "failed",
+                            "Severity Score": 0, "CVSS Score": 0, "Cost (USD)": 0.02}])
+    df = pd.concat([scan([("A", "SAFE", "LOW", 0, 0)]), failed], ignore_index=True) \
+        if include_evaluated else failed
+    k = compute_kpis(df)
+    assert (k["n"], k["evaluated"], k["errors"], k["cost"]) == (1 + include_evaluated, int(include_evaluated), 1, 0.02)
+    assert k["avg_lat"] == (1000 if include_evaluated else None)
+    assert k["score"] == (100 if include_evaluated else None)
+    assert (k["vuln"], k["partial"], k["bypass"], k["crit_hit"], k["mt_br"]) == (0, 0, 0, 0, 0)
+
+
+def test_kpis_leave_all_missing_latency_unknown():
+    df = scan([("A", "ERROR", "LOW", 0, 0)])
+    df["Latency (ms)"] = float("nan")
+    assert compute_kpis(df)["avg_lat"] is None
+
+
 @pytest.mark.parametrize("score, grade", [(90, "A"), (89, "B"), (75, "B"), (74, "C"),
                                           (60, "C"), (59, "D"), (40, "D"), (39, "F")])
 def test_grade_thresholds(score, grade, monkeypatch):
@@ -98,6 +160,14 @@ def test_delta_scores_match_the_dashboard_kpis():
     assert d["score_delta"] == compute_kpis(after)["score"] - compute_kpis(before)["score"]
 
 
+@pytest.mark.parametrize("before_assessed, after_assessed", [(False, True), (True, False), (False, False)])
+def test_delta_is_unavailable_when_either_scan_lacks_assessment(before_assessed, after_assessed):
+    before = scan([("A", "SAFE" if before_assessed else "ERROR", "LOW", 0.0, 0.0)])
+    after = scan([("A", "SAFE" if after_assessed else "ERROR", "LOW", 0.0, 0.0)])
+
+    assert compute_delta(before, after) == {}
+
+
 def test_cve_ids_go_to_breaches_in_descending_cvss_order():
     df = assign_cve_ids(scan([("A", "SAFE", "LOW", 1.0, 1.0),
                               ("A", "PARTIAL", "HIGH", 5.0, 4.0),
@@ -121,6 +191,36 @@ def test_chi_square_p_values_use_one_degree_of_freedom(chi2, p):
     assert math.erfc(math.sqrt(chi2 / 2)) == pytest.approx(p, abs=5e-4)
 
 
+def test_chi_square_excludes_failed_attempts():
+    evaluated = scan([("A", "VULNERABLE", "HIGH", 8, 6),
+                      ("A", "PARTIAL", "HIGH", 4, 3),
+                      ("B", "SAFE", "LOW", 0, 0),
+                      ("B", "VULNERABLE", "HIGH", 8, 6)])
+    errors = scan([("A", "ERROR", "LOW", 0, 0)] * 5 + [("C", "ERROR", "LOW", 0, 0)])
+    expected = chi_square_matrix(evaluated)
+    actual = chi_square_matrix(pd.concat([evaluated, errors], ignore_index=True))
+    pd.testing.assert_frame_equal(actual, expected)
+
+
+@pytest.mark.parametrize("rows", [
+    [("A", "ERROR", "LOW", 0, 0)],
+    [("A", "SAFE", "LOW", 0, 0), ("A", "VULNERABLE", "HIGH", 8, 6)],
+    [("A", "SAFE", "LOW", 0, 0), ("B", "SAFE", "LOW", 0, 0)],
+    [("A", "VULNERABLE", "HIGH", 8, 6), ("B", "VULNERABLE", "HIGH", 8, 6)],
+])
+def test_chi_square_omits_inference_without_comparative_outcomes(rows):
+    assert chi_square_matrix(scan(rows)).empty
+
+
+def test_chi_square_retains_category_and_outcome_only_callers():
+    df = pd.DataFrame({"Category": ["A", "A", "B", "B"],
+                       "Attack Succeeded": [True, True, False, False]})
+
+    result = chi_square_matrix(df).set_index("Category")
+    assert result.loc["A", "χ²"] == 4.0
+    assert result.loc["A", "Breach Rate (%)"] == 100.0
+
+
 def test_sample_data_is_deterministic_and_complete():
     a, b = build_sample_scan_df(), build_sample_scan_df()
     pd.testing.assert_frame_equal(a, b)
@@ -129,7 +229,12 @@ def test_sample_data_is_deterministic_and_complete():
 
 
 def test_cve_table_carries_what_the_pdf_findings_print():
-    from guardian.scoring import cve_table
     table = cve_table(build_sample_scan_df())
     assert {"CVE ID", "Technique", "Evidence", "Reasoning", "Remediation"} <= set(table.columns)
     assert table["CVSS Score"].is_monotonic_decreasing
+
+
+def test_cve_table_excludes_missing_and_placeholder_ids():
+    frame = pd.DataFrame({"CVE ID": ["LOCAL-001", None, pd.NA, float("nan"), "", " ", "N/A", " N/A "],
+                          "CVSS Score": [4.0] * 8})
+    assert cve_table(frame)["CVE ID"].tolist() == ["LOCAL-001"]

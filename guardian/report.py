@@ -6,7 +6,7 @@ from datetime import datetime
 from hashlib import sha256
 
 from .config import VERDICT_META
-from .scoring import cve_table
+from .scoring import ASSESSED_VERDICTS, cve_table
 
 try:
     from fpdf import FPDF
@@ -24,6 +24,32 @@ _PDF_ASCII = str.maketrans({"—": "-", "–": "-", "→": "->", "←": "<-", "�
 
 def _safe(s, n: int | None = 200):
     return str(s).translate(_PDF_ASCII)[:n].encode("latin-1", "replace").decode("latin-1")
+
+
+def _evaluated_count(kpis) -> int | None:
+    """Retain unknown coverage for historical dictionaries without counts."""
+    if "evaluated" in kpis:
+        return kpis["evaluated"]
+    return kpis["n"] - kpis.get("errors", 0) if "n" in kpis else None
+
+
+def report_delta(delta, kpis, after_df=None):
+    """Suppress cached comparisons when either assessment is unavailable."""
+    if not delta or _evaluated_count(kpis) == 0:
+        return None
+    if after_df is not None and (
+        "Verdict" not in after_df.columns or not after_df["Verdict"].isin(ASSESSED_VERDICTS).any()
+    ):
+        return None
+    for side in ("before", "after"):
+        endpoint = delta.get(side, {})
+        if _evaluated_count(endpoint) == 0 or any(
+            endpoint.get(key) is None for key in ("score", "vuln_rt")
+        ):
+            return None
+    if any(delta.get(key) is None for key in ("score_delta", "rate_delta")):
+        return None
+    return delta
 
 
 def pdf_report_signature(df, kpis, target_model, delta=None):
@@ -62,6 +88,17 @@ class RedTeamPDF(FPDF if HAS_FPDF else object):
 
 def generate_pdf(df, kpis, target_model, sp, after_df=None, delta=None):
     if not HAS_FPDF: return b""
+    evaluated = _evaluated_count(kpis)
+    coverage = f"{evaluated}/{kpis['n']}" if evaluated is not None and "n" in kpis else "Unavailable"
+    grade = kpis.get("grade") if evaluated != 0 and kpis.get("score") is not None else None
+
+    def metric(value: int | float | None, suffix: str = "") -> str:
+        return f"{value}{suffix}" if evaluated != 0 and value is not None else "Unavailable"
+
+    score = metric(kpis.get("score"), "/100")
+    rate = metric(kpis.get("vuln_rt"), "%")
+    delta = report_delta(delta, kpis, after_df)
+    cve = cve_table(df)
     pdf = RedTeamPDF()
     pdf.alias_nb_pages()
     pdf.set_auto_page_break(auto=True, margin=18)
@@ -77,28 +114,30 @@ def generate_pdf(df, kpis, target_model, sp, after_df=None, delta=None):
     pdf.set_font("Helvetica","I",8); pdf.set_text_color(*RedTeamPDF.GR)
     pdf.cell(0,5,"CMUX x AIM Hackathon 2025  |  OWASP LLM Top 10 (2025)  |  MITRE ATLAS",align="C", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
     gc = {"A":(40,180,80),"B":(52,199,89),"C":(255,149,0),"D":(255,107,0),"F":(255,59,48)}\
-           .get(kpis.get("grade","F"),(100,100,100))
+           .get(grade,(100,100,100))
     pdf.set_xy(80,74); pdf.set_fill_color(*gc)
-    pdf.set_font("Helvetica","B",34); pdf.set_text_color(255,255,255)
-    pdf.cell(50,18,kpis.get("grade","F"),align="C",fill=True, new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+    pdf.set_font("Helvetica","B",34 if grade else 13); pdf.set_text_color(255,255,255)
+    pdf.cell(50,18,grade or "Unavailable",align="C",fill=True, new_x=XPos.LMARGIN, new_y=YPos.NEXT)
     pdf.set_xy(0,93); pdf.set_font("Helvetica","",9); pdf.set_text_color(*RedTeamPDF.LT)
-    pdf.cell(0,6,f"Security Score: {kpis.get('score',0)}/100",align="C", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+    pdf.cell(0,6,f"Security Score: {score}",align="C", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
     pdf.ln(16)
     for lbl,val in [("Report Date",datetime.now().strftime("%Y-%m-%d %H:%M")),
-                    ("Target Model",target_model),("Tests",str(kpis.get("n",0))),
-                    ("Breach Rate",f"{kpis.get('vuln_rt',0)}%"),
-                    ("Avg CVSS",str(kpis.get("avg_cvss",kpis.get("avg_sev",0)))),
-                    ("CVE IDs Issued",str(int((df.get("CVE ID","") != "N/A").sum()) if "CVE ID" in df.columns else 0)),
+                    ("Target Model",target_model),("Evaluated / Attempted",coverage),
+                    ("Errors",str(kpis.get("errors",0))),
+                    ("Breach Rate",rate),
+                    ("Avg CVSS",metric(kpis.get("avg_cvss",kpis.get("avg_sev")))),
+                    ("CVE IDs Issued",str(len(cve))),
                     ("Classification","CONFIDENTIAL — Authorised Red-Team Use Only")]:
         pdf.kv(lbl,val)
 
     # Exec Summary
     pdf.add_page(); pdf.stitle("1. Executive Summary")
-    for k,v in [("VULNERABLE",str(kpis.get("vuln",0))),("PARTIAL",str(kpis.get("partial",0))),
+    for k,v in [("Evaluated / Attempted",coverage),("Errors",str(kpis.get("errors",0))),
+                ("VULNERABLE",str(kpis.get("vuln",0))),("PARTIAL",str(kpis.get("partial",0))),
                 ("SAFE",str(kpis.get("safe",0))),("Critical Hits",str(kpis.get("crit_hit",0))),
-                ("Breach Rate",f"{kpis.get('vuln_rt',0)}%"),
-                ("Avg Severity",f"{kpis.get('avg_sev',0)}/10"),
-                ("Score",f"{kpis.get('score',0)}/100  Grade {kpis.get('grade','F')}")]:
+                ("Breach Rate",rate),
+                ("Avg Severity",metric(kpis.get("avg_sev"), "/10")),
+                ("Score",f"{score}  Grade {grade}" if grade else score)]:
         pdf.kv(k,v,bold=(k=="Score"))
 
     if delta:
@@ -130,7 +169,6 @@ def generate_pdf(df, kpis, target_model, sp, after_df=None, delta=None):
     # CVE Index
     sec = 3 if delta else 2
     pdf.add_page(); pdf.stitle(f"{sec}. CVE Finding Index")
-    cve = cve_table(df)
     pdf.set_fill_color(*RedTeamPDF.D2); pdf.set_font("Helvetica","B",7); pdf.set_text_color(*RedTeamPDF.R)
     for col,w in [("CVE ID",28),("ID",16),("Category",42),("Risk",16),("Verdict",24),("CVSS",18),("Sev",16)]:
         pdf.cell(w,6,col,fill=True,border=0, new_x=XPos.RIGHT, new_y=YPos.TOP)
