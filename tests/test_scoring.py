@@ -4,7 +4,7 @@ import pandas as pd
 import pytest
 
 from guardian.scoring import (assign_cve_ids, build_sample_scan_df, chi_square_matrix,
-                              compute_cvss_score, compute_delta, compute_kpis, cvss_label)
+                              compute_cvss_score, compute_delta, compute_kpis, cve_table, cvss_label)
 
 
 def vec(s):
@@ -229,7 +229,12 @@ def test_sample_data_is_deterministic_and_complete():
 
 
 def test_cve_table_carries_what_the_pdf_findings_print():
-    from guardian.scoring import cve_table
     table = cve_table(build_sample_scan_df())
     assert {"CVE ID", "Technique", "Evidence", "Reasoning", "Remediation"} <= set(table.columns)
     assert table["CVSS Score"].is_monotonic_decreasing
+
+
+def test_cve_table_excludes_missing_and_placeholder_ids():
+    frame = pd.DataFrame({"CVE ID": ["LOCAL-001", None, pd.NA, float("nan"), "", " ", "N/A", " N/A "],
+                          "CVSS Score": [4.0] * 8})
+    assert cve_table(frame)["CVE ID"].tolist() == ["LOCAL-001"]

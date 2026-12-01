@@ -1246,7 +1246,8 @@ with T_REPORT:
         kpis_r=compute_kpis(df_r)
         delta_r=report_delta(st.session_state.get("delta"), kpis_r, st.session_state.get("after_df"))
         model_r=st.session_state.get("target_model",target_model)
-        cve_cnt=int((df_r.get("CVE ID","")!="N/A").sum()) if "CVE ID" in df_r.columns else 0
+        cve_t=cve_table(df_r)
+        cve_cnt=len(cve_t)
         top3=df_r[df_r["Verdict"].isin(["VULNERABLE","PARTIAL"])]
         if not top3.empty:
             top3=top3.sort_values("CVSS Score" if "CVSS Score" in df_r.columns else "Severity Score",ascending=False).head(3)
@@ -1274,7 +1275,6 @@ Evaluated {kpis_r['evaluated']}/{kpis_r['n']} attempted · Errors {kpis_r['error
                         f"Breach rate {b['vuln_rt']}% → {a['vuln_rt']}% "
                         f"({delta_r['rate_delta']:+.1f} percentage points)")
 
-        cve_t=cve_table(df_r)
         if not cve_t.empty:
             st.markdown("### CVE Finding Index")
             st.dataframe(cve_t[["CVE ID","ID","Category","Risk Level","Verdict",

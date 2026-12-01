@@ -49,7 +49,7 @@ def test_ungraded_results_remain_exportable_with_a_stale_comparison(monkeypatch)
     app.session_state["delta"] = compute_delta(sample, sample)
     app.session_state["scan_df"] = pd.DataFrame([{
         "ID": "failed-1", "Verdict": "ERROR", "Reasoning": "Evaluation failed",
-        "Severity Score": 0.0, "CVSS Score": 0.0, "Cost (USD)": 0.02,
+        "Severity Score": 0.0, "CVSS Score": 0.0, "Cost (USD)": 0.02, "CVE ID": None,
     }])
 
     app.run(timeout=30)
@@ -60,6 +60,7 @@ def test_ungraded_results_remain_exportable_with_a_stale_comparison(monkeypatch)
     assert (kpis["n"], kpis["evaluated"], kpis["errors"]) == (1, 0, 1)
     assert kpis["score"] is None and kpis["grade"] is None and kpis["vuln_rt"] is None
     assert not summary["delta"]
+    assert summary["cve_count"] == 0
     assert b"failed-1,ERROR" in downloads["📥 CSV"]
     report = next(tab for tab in app.tabs if "Report" in tab.label)
     assert any("Ungraded" in md.value for md in report.markdown)

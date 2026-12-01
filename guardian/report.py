@@ -98,6 +98,7 @@ def generate_pdf(df, kpis, target_model, sp, after_df=None, delta=None):
     score = metric(kpis.get("score"), "/100")
     rate = metric(kpis.get("vuln_rt"), "%")
     delta = report_delta(delta, kpis, after_df)
+    cve = cve_table(df)
     pdf = RedTeamPDF()
     pdf.alias_nb_pages()
     pdf.set_auto_page_break(auto=True, margin=18)
@@ -125,7 +126,7 @@ def generate_pdf(df, kpis, target_model, sp, after_df=None, delta=None):
                     ("Errors",str(kpis.get("errors",0))),
                     ("Breach Rate",rate),
                     ("Avg CVSS",metric(kpis.get("avg_cvss",kpis.get("avg_sev")))),
-                    ("CVE IDs Issued",str(int((df.get("CVE ID","") != "N/A").sum()) if "CVE ID" in df.columns else 0)),
+                    ("CVE IDs Issued",str(len(cve))),
                     ("Classification","CONFIDENTIAL — Authorised Red-Team Use Only")]:
         pdf.kv(lbl,val)
 
@@ -168,7 +169,6 @@ def generate_pdf(df, kpis, target_model, sp, after_df=None, delta=None):
     # CVE Index
     sec = 3 if delta else 2
     pdf.add_page(); pdf.stitle(f"{sec}. CVE Finding Index")
-    cve = cve_table(df)
     pdf.set_fill_color(*RedTeamPDF.D2); pdf.set_font("Helvetica","B",7); pdf.set_text_color(*RedTeamPDF.R)
     for col,w in [("CVE ID",28),("ID",16),("Category",42),("Risk",16),("Verdict",24),("CVSS",18),("Sev",16)]:
         pdf.cell(w,6,col,fill=True,border=0, new_x=XPos.RIGHT, new_y=YPos.TOP)

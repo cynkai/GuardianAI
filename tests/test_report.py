@@ -32,6 +32,20 @@ def assessed_kpis():
             "vuln_rt": 33.3, "avg_cvss": 4.5, "avg_sev": 3.5}
 
 
+def test_pdf_finding_count_and_index_survive_csv_round_trip(pdf_cells):
+    sample = build_sample_scan_df()
+    issued = sample.loc[sample["CVE ID"] != "N/A", "CVE ID"].tolist()
+    stored = pd.read_csv(io.BytesIO(df_to_csv(sample)))
+    assert stored["CVE ID"].isna().any()
+
+    generate_pdf(stored, compute_kpis(stored), "offline-model", "")
+
+    texts = [text for text, _ in pdf_cells]
+    assert texts[texts.index("CVE IDs Issued") + 1] == str(len(issued))
+    assert sorted(text for text in texts if text in issued) == sorted(issued)
+    assert "nan" not in texts
+
+
 @pytest.mark.parametrize("legacy", [False, True])
 def test_pdf_displays_evaluated_coverage_and_numeric_metrics(pdf_cells, assessed_kpis, legacy):
     if legacy:

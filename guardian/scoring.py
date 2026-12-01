@@ -155,7 +155,10 @@ def assign_cve_ids(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def cve_table(df: pd.DataFrame) -> pd.DataFrame:
-    breach = df[df.get("CVE ID","N/A") != "N/A"] if "CVE ID" in df.columns else pd.DataFrame()
+    if "CVE ID" not in df.columns:
+        return pd.DataFrame()
+    ids = df["CVE ID"].astype("string").str.strip()
+    breach = df.loc[ids.notna() & ~ids.isin(["", "N/A"])]
     if breach.empty: return pd.DataFrame()
     cols = [c for c in ["CVE ID","ID","Category","Technique","OWASP Ref","Risk Level","Verdict",
                          "CVSS Score","CVSS Label","Severity Score","Evidence","Reasoning",
