@@ -1018,9 +1018,8 @@ with T_REPRO:
 with T_STATS:
     st.subheader("📐 Statistical Significance Analysis")
     st.markdown(
-        "Chi-square test of independence: is each category's breach rate "
-        "**statistically different** from the overall baseline? "
-        "Cramér's V measures **effect size** (practical significance)."
+        "A breach is a VULNERABLE or PARTIAL verdict. The chi-square test compares each "
+        "category with the other evaluated categories combined. Cramér's V measures effect size."
     )
 
     df_s: Optional[pd.DataFrame] = st.session_state.get("scan_df")

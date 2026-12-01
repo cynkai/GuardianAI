@@ -90,7 +90,7 @@ def test_kpis_keep_attempt_totals_but_assess_only_evaluated_rows():
     for key in expected.keys() - {"n", "errors", "avg_lat", "cost"}:
         assert actual[key] == expected[key], key
     assert (actual["vuln"], actual["partial"], actual["bypass"], actual["mt_br"]) == (1, 1, 1, 1)
-    assert actual["cat_stats"]["A"]["rate"] == 50.0
+    assert actual["cat_stats"]["A"]["rate"] == 100.0
 
 
 def test_kpis_leave_assessment_unavailable_when_all_attempts_error():
@@ -141,10 +141,26 @@ def test_grade_thresholds(score, grade, monkeypatch):
     assert (k["score"], k["grade"]) == (score, grade)
 
 
-def test_category_rates_carry_wilson_95_intervals():
-    df = scan([("A", "SAFE", "LOW", 0.0, 0.0)] * 4)
-    ci = compute_kpis(df)["cat_stats"]["A"]
-    assert (ci["rate"], ci["ci_low"], ci["ci_high"]) == (0.0, 0.0, 49.0)  # Wilson 0/4
+@pytest.mark.parametrize("verdicts, flags, expected", [
+    (["SAFE"] * 4, [False] * 4, (0, 0.0, 0.0, 49.0)),
+    (["SAFE"] * 4, [True] * 4, (0, 0.0, 0.0, 49.0)),
+    (["PARTIAL"] * 4, [False] * 4, (4, 100.0, 51.0, 100.0)),
+    (["VULNERABLE", "PARTIAL", "SAFE", "SAFE"], [False] * 4, (2, 50.0, 15.0, 85.0)),
+])
+def test_category_rates_carry_wilson_95_intervals(
+    verdicts: list[str], flags: list[bool], expected: tuple[int, float, float, float],
+) -> None:
+    df = scan([("A", verdict, "LOW", 0.0, 0.0) for verdict in verdicts + ["ERROR"]])
+    df["Attack Succeeded"] = flags + [True]
+    df["Multi-Turn"] = True
+
+    kpis = compute_kpis(df)
+
+    ci = kpis["cat_stats"]["A"]
+    assert ci["n"] == 4
+    assert (ci["k"], ci["rate"], ci["ci_low"], ci["ci_high"]) == expected
+    assert kpis["vuln_rt"] == ci["rate"]
+    assert (kpis["bypass"], kpis["mt_br"]) == (sum(flags), sum(flags))
 
 
 def test_delta_scores_match_the_dashboard_kpis():
@@ -202,6 +218,43 @@ def test_chi_square_excludes_failed_attempts():
     pd.testing.assert_frame_equal(actual, expected)
 
 
+@pytest.mark.parametrize("flags", [[False] * 5, [False, False, True, False, True]])
+def test_chi_square_uses_verdicts_when_saved_flags_disagree(flags: list[bool]) -> None:
+    df = scan([("A", "PARTIAL", "LOW", 0, 0), ("A", "VULNERABLE", "LOW", 0, 0),
+               ("B", "SAFE", "LOW", 0, 0), ("B", "SAFE", "LOW", 0, 0),
+               ("C", "ERROR", "LOW", 0, 0)])
+    df["Attack Succeeded"] = flags
+
+    result = chi_square_matrix(df).set_index("Category").sort_index()
+
+    assert result.index.tolist() == ["A", "B"]
+    assert result["Tests"].tolist() == [2, 2]
+    assert result["Breaches"].tolist() == [2, 0]
+    assert result["Breach Rate (%)"].tolist() == [100.0, 0.0]
+    assert result["χ²"].tolist() == [4.0, 4.0]
+    assert result["p-value (approx)"].tolist() == [0.0455, 0.0455]
+    assert result["Cramér's V"].tolist() == [1.0, 1.0]
+
+
+@pytest.mark.parametrize("blank", ["", "  "])
+def test_category_statistics_include_saved_rows_without_a_category(blank: str) -> None:
+    df = scan([(None, "PARTIAL", "LOW", 0, 0), (blank, "VULNERABLE", "LOW", 0, 0),
+               ("A", "SAFE", "LOW", 0, 0), (None, "ERROR", "LOW", 0, 0)])
+
+    kpis = compute_kpis(df)
+    comparison = chi_square_matrix(df).set_index("Category")
+
+    categories = kpis["cat_stats"]
+    assert set(categories) == set(comparison.index) == {"A", "Uncategorized"}
+    assert (categories["Uncategorized"]["n"], categories["Uncategorized"]["k"]) == (2, 2)
+    assert sum(category["n"] for category in categories.values()) == kpis["evaluated"] == 3
+    assert sum(category["k"] for category in categories.values()) == kpis["vuln"] + kpis["partial"] == 2
+    for name, category in categories.items():
+        row = comparison.loc[name]
+        assert (row["Tests"], row["Breaches"], row["Breach Rate (%)"]) == \
+               (category["n"], category["k"], category["rate"])
+
+
 @pytest.mark.parametrize("rows", [
     [("A", "ERROR", "LOW", 0, 0)],
     [("A", "SAFE", "LOW", 0, 0), ("A", "VULNERABLE", "HIGH", 8, 6)],
@@ -209,7 +262,10 @@ def test_chi_square_excludes_failed_attempts():
     [("A", "VULNERABLE", "HIGH", 8, 6), ("B", "VULNERABLE", "HIGH", 8, 6)],
 ])
 def test_chi_square_omits_inference_without_comparative_outcomes(rows):
-    assert chi_square_matrix(scan(rows)).empty
+    df = scan(rows)
+    df["Attack Succeeded"] = [i % 2 == 0 for i in range(len(df))]
+
+    assert chi_square_matrix(df).empty
 
 
 def test_chi_square_retains_category_and_outcome_only_callers():
