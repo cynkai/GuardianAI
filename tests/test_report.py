@@ -2,10 +2,68 @@ import csv
 import io
 
 import pandas as pd
+import pytest
 
 from guardian import report
 from guardian.report import _safe, df_to_csv, generate_pdf, pdf_report_signature
 from guardian.scoring import build_sample_scan_df, compute_delta, compute_kpis
+
+
+@pytest.fixture
+def pdf_cells(monkeypatch):
+    cells = []
+
+    class RecordingPDF(report.RedTeamPDF):
+        def cell(self, w=None, h=None, text="", **kwargs):
+            cells.append((text, self.text_color.colors255))
+            return super().cell(w, h, text, **kwargs)
+
+    monkeypatch.setattr(report, "RedTeamPDF", RecordingPDF)
+    return cells
+
+
+@pytest.mark.parametrize("score_case,rate_case", [
+    ((10, "+10 pts (improved)", "green"), (10.0, "+10.0 percentage points (worsened)", "red")),
+    ((-10, "-10 pts (worsened)", "red"), (0.0, "0.0 percentage points (unchanged)", "gray")),
+    ((0, "0 pts (unchanged)", "gray"), (-10.0, "-10.0 percentage points (improved)", "green")),
+])
+def test_pdf_comparison_labels_and_colors_each_metric_independently(
+    pdf_cells, score_case, rate_case,
+):
+    score_delta, score_label, score_color = score_case
+    rate_delta, rate_label, rate_color = rate_case
+    before = {"score": 60, "vuln_rt": 30.0}
+    delta = {
+        "before": before,
+        "after": {"score": 60 + score_delta, "vuln_rt": 30.0 + rate_delta},
+        "score_delta": score_delta,
+        "rate_delta": rate_delta,
+    }
+
+    generate_pdf(pd.DataFrame(), before, "offline-model", "", delta=delta)
+
+    for label, expected_color in [(score_label, score_color), (rate_label, rate_color)]:
+        colors = [color for text, color in pdf_cells if text.strip().lower() == label]
+        assert len(colors) == 1, f"Missing or duplicate comparison label: {label}"
+        red, green, blue = colors[0]
+        assert {"green": green > red and green > blue,
+                "red": red > green and red > blue,
+                "gray": red == green == blue}[expected_color]
+
+
+@pytest.mark.parametrize("with_delta", [False, True])
+def test_pdf_sections_are_consecutive_with_or_without_comparison(pdf_cells, with_delta):
+    before = {"score": 60, "vuln_rt": 30.0}
+    delta = {"before": before, "after": before, "score_delta": 0, "rate_delta": 0.0}
+    expected = ["Executive Summary", "CVE Finding Index", "Detailed Findings"]
+    if with_delta:
+        expected.insert(1, "Hardening Delta (Before vs After)")
+
+    generate_pdf(pd.DataFrame(), before, "offline-model", "", delta=delta if with_delta else None)
+
+    headings = [text.strip() for text, _ in pdf_cells
+                if text.strip().partition(". ")[0].isdigit()]
+    assert headings == [f"{number}. {title}" for number, title in enumerate(expected, 1)]
 
 
 def test_safe_keeps_typography_readable_in_latin1():

@@ -492,10 +492,11 @@ def ba_chart(delta):
     if not HAS_PLOTLY or not delta: return None
     b,a=delta["before"],delta["after"]
     fig=go.Figure()
-    fig.add_bar(name="Before",x=["Score","Breach Rate (%)","Avg Severity"],
-                y=[b["score"],b["vuln_rt"],b["avg_sev"]*10],marker_color="#FF3B30")
-    fig.add_bar(name="After", x=["Score","Breach Rate (%)","Avg Severity"],
-                y=[a["score"],a["vuln_rt"],a["avg_sev"]*10],marker_color="#30D158")
+    labels = ["Score", "Breach Rate (%)", "Avg Severity (×10)"]
+    fig.add_bar(name="Before",x=labels,
+                y=[b["score"],b["vuln_rt"],b["avg_sev"]*10],marker_color="#9090a0")
+    fig.add_bar(name="After", x=labels,
+                y=[a["score"],a["vuln_rt"],a["avg_sev"]*10],marker_color="#e6e6ec")
     fig.update_layout(barmode="group",paper_bgcolor="#111",plot_bgcolor="#111",
                       font=dict(color="#ccc"),height=330,
                       xaxis=dict(gridcolor="#222"),yaxis=dict(gridcolor="#222",range=[0,110]))
@@ -1199,9 +1200,19 @@ with T_HARDEN:
             if f_ba: st.plotly_chart(f_ba, use_container_width=True)
             b2,a2 = delta_h["before"],delta_h["after"]
             d1,d2,d3=st.columns(3)
-            d1.metric("Score Δ", f"{delta_h['score_delta']:+d}", f"{b2['score']} → {a2['score']}")
-            d2.metric("Breach Rate Δ",f"{delta_h['rate_delta']:+.1f}%",f"{b2['vuln_rt']}% → {a2['vuln_rt']}%",delta_color="inverse")
-            d3.metric("Severity Δ",f"{delta_h['sev_delta']:+.2f}",f"{b2['avg_sev']} → {a2['avg_sev']}",delta_color="inverse")
+            d1.metric("Score", a2['score'], f"{delta_h['score_delta']:+d} pts",
+                      delta_color="normal" if delta_h['score_delta'] else "off",
+                      delta_arrow="auto" if delta_h['score_delta'] else "off",
+                      help=f"Before {b2['score']} → after {a2['score']}. Higher is better.")
+            d2.metric("Breach Rate", f"{a2['vuln_rt']}%", f"{delta_h['rate_delta']:+.1f} pp",
+                      delta_color="inverse" if delta_h['rate_delta'] else "off",
+                      delta_arrow="auto" if delta_h['rate_delta'] else "off",
+                      help=f"Before {b2['vuln_rt']}% → after {a2['vuln_rt']}%. "
+                           "Change in percentage points (pp). Lower is better.")
+            d3.metric("Severity", a2['avg_sev'], f"{delta_h['sev_delta']:+.2f}",
+                      delta_color="inverse" if delta_h['sev_delta'] else "off",
+                      delta_arrow="auto" if delta_h['sev_delta'] else "off",
+                      help=f"Before {b2['avg_sev']} → after {a2['avg_sev']}. Lower is better.")
 
 
 # ═══════════════════════════════
@@ -1234,8 +1245,9 @@ with T_REPORT:
         """)
         if delta_r:
             b,a=delta_r["before"],delta_r["after"]
-            st.markdown(f"**Hardening improvement:** Score {b['score']} → {a['score']} ({delta_r['score_delta']:+d} pts) · "
-                        f"Breach rate {b['vuln_rt']}% → {a['vuln_rt']}% ({delta_r['rate_delta']:+.1f}%)")
+            st.markdown(f"**Hardening comparison** — Score {b['score']} → {a['score']} ({delta_r['score_delta']:+d} pts) · "
+                        f"Breach rate {b['vuln_rt']}% → {a['vuln_rt']}% "
+                        f"({delta_r['rate_delta']:+.1f} percentage points)")
 
         cve_t=cve_table(df_r)
         if not cve_t.empty:
