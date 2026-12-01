@@ -115,6 +115,10 @@ diff -u reports/judge-agreement/agreement.json "$out_dir/agreement.json"
 ```
 
 The command compares all 20 labels. A matching report produces no `diff` output.
+Each JSON object in the label file must have unique keys, and each scan must have
+one `ID`, `Category`, and `Verdict` column. The command identifies duplicates
+before writing the report. A successful run replaces the previous `agreement.json`
+in the output directory. Choose an output path distinct from the input files.
 
 ### Annotate a new set of responses
 

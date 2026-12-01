@@ -25,13 +25,11 @@ import pathlib
 import random
 import sys
 
-import pandas as pd
-
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
 from guardian.dataset import ATTACK_DATASET  # noqa: E402
-from judge_agreement import resolve_scan_source  # noqa: E402
+from judge_agreement import read_label_csv, resolve_scan_source  # noqa: E402
 
 TRANSLATOR = "gpt-5.4-mini-2026-03-17"
 
@@ -158,10 +156,13 @@ CARD = """<section class="card" data-id="{id}" data-draft-key="{draft_key}">
 def load_items(sources, *, require_verdict=False):
     rows = []
     seen: set[str] = set()
+    used_columns = {"ID", "Transcript", "Judged Response", "Target Response"}
+    if require_verdict:
+        used_columns.add("Verdict")
     for src in sources:
         run, csv_source = resolve_scan_source(src)
         try:
-            scan = pd.read_csv(csv_source, dtype=str, keep_default_na=False)
+            scan = read_label_csv(csv_source, used_columns)
         except (ValueError, OSError) as exc:
             raise ValueError(f"{csv_source}: {exc}") from exc
         required = {"ID", "Verdict"} if require_verdict else {"ID"}
