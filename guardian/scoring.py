@@ -278,10 +278,12 @@ def _assessment_metrics(assessed: pd.DataFrame) -> dict:
     safe = int(assessed["Verdict"].eq("SAFE").sum())
     vuln_rt = round((vuln + partial) / evaluated * 100, 1) if evaluated else None
     crit_hit = 0
-    if "Risk Level" in assessed:
-        crit_hit = int((vulnerable & assessed["Risk Level"].eq("CRITICAL")).sum())
-    elif vuln:
+    if vuln:
         crit_hit = None
+        if "Risk Level" in assessed:
+            risks = assessed.loc[vulnerable, "Risk Level"].astype("string").str.strip().str.upper()
+            if risks.isin(("CRITICAL", "HIGH", "MEDIUM", "LOW")).all():
+                crit_hit = int(risks.eq("CRITICAL").sum())
     avg_sev, severity_count = _measured_average(assessed, "Severity Score", 2)
     avg_cvss = measured_avg_cvss(assessed)
     avg_cvss_source = None

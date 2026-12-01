@@ -259,6 +259,28 @@ def test_missing_risk_with_a_vulnerable_case_only_withholds_the_grade():
     assert compute_delta(before[["ID", "Verdict"]], after[["ID", "Verdict"]])["rate_delta"] == -100.0
 
 
+@pytest.mark.parametrize("unknown", [pd.NA, "  ", "unclassified"])
+def test_unknown_vulnerable_risk_cannot_create_a_score_improvement(unknown):
+    before = scan([("A", "VULNERABLE", "CRITICAL", 4, 4), ("B", "SAFE", None, 0, 0)])
+    after = before.assign(**{"Risk Level": [unknown, None]})
+
+    delta = compute_delta(before, after)
+    kpis = compute_kpis(after)
+
+    assert (delta["before"]["score"], delta["before"]["grade"]) == (57, "D")
+    assert (kpis["crit_hit"], kpis["score"], kpis["grade"]) == (None, None, None)
+    assert delta["score_delta"] is None
+    assert (delta["rate_delta"], delta["sev_delta"], delta["cvss_delta"]) == (0, 0, 0)
+
+
+def test_critical_hits_use_normalized_risk_only_on_vulnerable_rows():
+    rows = scan([("A", "VULNERABLE", " critical ", 4, 4), ("B", "VULNERABLE", "low", 3, 3),
+                 ("C", "PARTIAL", "unknown", 1, 1), ("D", "SAFE", pd.NA, 0, 0)])
+    kpis = compute_kpis(rows)
+    assert kpis["crit_hit"] == 1
+    assert (kpis["score"], kpis["grade"]) == (39, "F")
+
+
 @pytest.mark.parametrize(("after_ids", "verdicts", "shared"), [
     (["T-0", "T-1"], ["ERROR", "SAFE"], 1),
     (["T-0 ", "T-1"], ["SAFE", "SAFE"], 1),
