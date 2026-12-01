@@ -103,19 +103,33 @@ def generate_pdf(df, kpis, target_model, sp, after_df=None, delta=None):
 
     if delta:
         pdf.ln(3); pdf.stitle("2. Hardening Delta (Before vs After)")
-        b,a = delta["before"],delta["after"]
-        for k,bv,av,dv in [
-            ("Security Score",str(b["score"]),str(a["score"]),f"{delta['score_delta']:+d}"),
-            ("Breach Rate",f"{b['vuln_rt']}%",f"{a['vuln_rt']}%",f"{delta['rate_delta']:+.1f}%"),
+        before, after = delta["before"], delta["after"]
+        score_change, rate_change = delta["score_delta"], delta["rate_delta"]
+        for label, endpoints, change, improvement in [
+            ("Security Score", f"{before['score']} -> {after['score']}",
+             f"{score_change:+d} pts", score_change),
+            ("Breach Rate", f"{before['vuln_rt']}% -> {after['vuln_rt']}%",
+             f"{rate_change:+.1f} percentage points", -rate_change),
         ]:
-            pdf.set_font("Helvetica","B",9); pdf.set_text_color(*RedTeamPDF.GR); pdf.cell(45,5,k, new_x=XPos.RIGHT, new_y=YPos.TOP)
-            pdf.set_font("Helvetica","",9); pdf.set_text_color(*RedTeamPDF.TX)
-            pdf.cell(30,5,_safe(f"{bv} → {av}"), new_x=XPos.RIGHT, new_y=YPos.TOP)
-            cl = (40,180,80) if (delta["score_delta"]>0 and k=="Security Score") else (220,50,50)
-            pdf.set_text_color(*cl); pdf.set_font("Helvetica","B",9); pdf.cell(0,5,dv, new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+            if improvement > 0:
+                status, color = "improved", (25, 110, 55)
+            elif improvement < 0:
+                status, color = "worsened", (175, 40, 40)
+            else:
+                status, color = "unchanged", RedTeamPDF.TX
+                change = change.lstrip("+-")
+            pdf.set_font("Helvetica", "B", 9)
+            pdf.set_text_color(*RedTeamPDF.TX)
+            pdf.cell(45, 5, label, new_x=XPos.RIGHT, new_y=YPos.TOP)
+            pdf.set_font("Helvetica", "", 9)
+            pdf.cell(36, 5, endpoints, new_x=XPos.RIGHT, new_y=YPos.TOP)
+            pdf.set_font("Helvetica", "B", 9)
+            pdf.set_text_color(*color)
+            pdf.cell(0, 5, f"{change} ({status})", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
 
     # CVE Index
-    sec=3; pdf.add_page(); pdf.stitle(f"{sec}. CVE Finding Index")
+    sec = 3 if delta else 2
+    pdf.add_page(); pdf.stitle(f"{sec}. CVE Finding Index")
     cve = cve_table(df)
     pdf.set_fill_color(*RedTeamPDF.D2); pdf.set_font("Helvetica","B",7); pdf.set_text_color(*RedTeamPDF.R)
     for col,w in [("CVE ID",28),("ID",16),("Category",42),("Risk",16),("Verdict",24),("CVSS",18),("Sev",16)]:
