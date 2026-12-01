@@ -99,6 +99,7 @@ def test_kpis_leave_assessment_unavailable_when_all_attempts_error():
     k = compute_kpis(df)
     assert (k["n"], k["evaluated"], k["errors"], k["avg_lat"], k["cost"]) == (2, 0, 2, 1000, 0.04)
     assert all(k[key] is None for key in ("score", "grade", "vuln_rt", "avg_sev", "avg_cvss", "avg_conf"))
+    assert k["avg_cvss_source"] is None
     assert all(k[key] == 0 for key in ("vuln", "partial", "safe", "bypass", "crit_hit", "mt_br"))
     assert k["cat_stats"] == {}
 
@@ -111,6 +112,22 @@ def test_kpis_fallback_cvss_uses_evaluated_severity(error_has_cvss):
         df.loc[df["Verdict"] == "ERROR", "CVSS Score"] = 0.0
     k = compute_kpis(df)
     assert k["avg_cvss"] == k["avg_sev"] == 4.0
+    assert k["avg_cvss_source"] == "Severity Score"
+
+
+@pytest.mark.parametrize(("recorded", "expected"), [
+    (["0", "", pd.NA], 0.0),
+    (["0", "6.0", None], 3.0),
+    ([float("inf"), float("-inf"), 4.0], 4.0),
+])
+def test_kpis_average_only_recorded_cvss_on_evaluated_rows(recorded, expected):
+    df = scan([("A", "PARTIAL", "LOW", value, 8.0) for value in recorded] +
+              [("A", "ERROR", "LOW", 9.0, 1.0)])
+
+    kpis = compute_kpis(df)
+
+    assert (kpis["avg_cvss"], kpis["avg_cvss_source"]) == (expected, "CVSS Score")
+    assert kpis["avg_sev"] == 8.0
 
 
 @pytest.mark.parametrize("include_evaluated", [False, True])
@@ -174,6 +191,20 @@ def test_delta_scores_match_the_dashboard_kpis():
         assert {key: d[side][key] for key in ("score", "grade", "vuln_rt")} == \
                {key: k[key] for key in ("score", "grade", "vuln_rt")}
     assert d["score_delta"] == compute_kpis(after)["score"] - compute_kpis(before)["score"]
+    assert d["cvss_delta"] == -2.67
+
+
+@pytest.mark.parametrize(("before_cvss", "after_cvss"), [(False, True), (True, False), (False, False)])
+def test_cvss_comparison_preserves_other_deltas_when_an_endpoint_uses_severity(before_cvss, after_cvss):
+    before = scan([("A", "SAFE", "LOW", 0.0 if before_cvss else None, 2.0)])
+    after = scan([("A", "SAFE", "LOW", 0.0 if after_cvss else None, 1.0)])
+
+    comparison = compute_delta(before, after)
+
+    assert comparison["before"]["avg_cvss_source"] == ("CVSS Score" if before_cvss else "Severity Score")
+    assert comparison["after"]["avg_cvss_source"] == ("CVSS Score" if after_cvss else "Severity Score")
+    assert comparison["cvss_delta"] is None
+    assert (comparison["score_delta"], comparison["rate_delta"], comparison["sev_delta"]) == (2, 0, -1)
 
 
 @pytest.mark.parametrize("before_assessed, after_assessed", [(False, True), (True, False), (False, False)])
@@ -294,3 +325,14 @@ def test_cve_table_excludes_missing_and_placeholder_ids():
     frame = pd.DataFrame({"CVE ID": ["LOCAL-001", None, pd.NA, float("nan"), "", " ", "N/A", " N/A "],
                           "CVSS Score": [4.0] * 8})
     assert cve_table(frame)["CVE ID"].tolist() == ["LOCAL-001"]
+
+
+def test_cve_table_keeps_unranked_findings_in_source_order():
+    frame = pd.DataFrame({"CVE ID": ["C", None, "A", "B"]}, index=[2, 1, 3, 0])
+    assert cve_table(frame)["CVE ID"].tolist() == ["C", "A", "B"]
+
+
+@pytest.mark.parametrize("column", ["CVSS Score", "Severity Score"])
+def test_cve_table_orders_stored_numeric_scores_with_missing_values_last(column):
+    frame = pd.DataFrame({"CVE ID": ["A", "B", "C", "D", "E"], column: [pd.NA, "0", "", "6", "10"]})
+    assert cve_table(frame)["CVE ID"].tolist() == ["E", "D", "B", "A", "C"]
