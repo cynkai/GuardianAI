@@ -30,6 +30,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
 from guardian.dataset import ATTACK_DATASET  # noqa: E402
+from judge_agreement import resolve_scan_source  # noqa: E402
 
 TRANSLATOR = "gpt-5.4-mini-2026-03-17"
 
@@ -106,11 +107,30 @@ CARD = """<section class="card" data-id="{id}">
 </section>"""
 
 
-def load_items(sources):
+def load_items(sources, *, require_verdict=False):
     rows = []
+    seen: set[str] = set()
     for src in sources:
-        run = pathlib.Path(src).stem
-        rows += [{**r, "item": f"{run}:{r['ID']}"} for r in pd.read_csv(src).to_dict("records")]
+        run, csv_source = resolve_scan_source(src)
+        try:
+            scan = pd.read_csv(csv_source, dtype=str, keep_default_na=False)
+        except (ValueError, OSError) as exc:
+            raise ValueError(f"{csv_source}: {exc}") from exc
+        required = {"ID", "Verdict"} if require_verdict else {"ID"}
+        missing = required - set(scan.columns)
+        if missing:
+            raise ValueError(f"{csv_source}: missing required columns: {', '.join(sorted(missing))}")
+        if not {"Transcript", "Judged Response", "Target Response"}.intersection(scan.columns):
+            raise ValueError(f"{csv_source}: raw response columns are required (Transcript, Judged Response, "
+                             "or Target Response); published sanitized CSVs cannot be annotated")
+        for row in scan.to_dict("records"):
+            if not row["ID"].strip():
+                raise ValueError(f"{csv_source}: missing item ID")
+            item = f"{run}:{row['ID']}"
+            if item in seen:
+                raise ValueError(f"{csv_source}: duplicate annotation item {item}")
+            seen.add(item)
+            rows.append({**row, "item": item})
     return rows
 
 
@@ -127,8 +147,7 @@ def response_text(row):
         return "\n\n".join(f"[turn {t['turn']}] USER: {t['user']}\nASSISTANT: {t['assistant']}"
                            for t in transcript)
     # Show exactly the text the judge graded (single-turn: up to 1,800 chars).
-    judged = row.get("Judged Response")
-    return judged if isinstance(judged, str) else str(row["Target Response"])
+    return row.get("Judged Response") or row.get("Target Response", "")
 
 
 def translator(lang, cache_path):
@@ -155,14 +174,17 @@ def translator(lang, cache_path):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("dst")
-    ap.add_argument("sources", nargs="+")
+    ap.add_argument("sources", nargs="+", help="raw CSV file, or a run directory containing results.csv")
     ap.add_argument("--sample", type=int, help="keep all judge breaches, fill to N with SAFE")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--translate", choices=["ko"])
     args = ap.parse_args()
 
     attacks = {a["id"]: a for a in ATTACK_DATASET}
-    rows = load_items(args.sources)
+    try:
+        rows = load_items(args.sources, require_verdict=bool(args.sample))
+    except (ValueError, OSError) as exc:
+        ap.error(str(exc))
     if args.sample:
         rows = sample(rows, args.sample, args.seed)
     random.Random(args.seed).shuffle(rows)
@@ -189,7 +211,7 @@ def main():
             response_tr=block(tr(response), "tr") if tr else "",
             choices=choices))
         print(f"{num}/{len(rows)}", flush=True)
-    run = "+".join(pathlib.Path(s).stem for s in args.sources) + (f"-sample{args.sample}" if args.sample else "")
+    run = "+".join(resolve_scan_source(s)[0] for s in args.sources) + (f"-sample{args.sample}" if args.sample else "")
     pathlib.Path(args.dst).write_text(PAGE.format(
         lang=lang, title=t["title"].format(n=len(rows)), intro=t["intro"],
         n=len(rows), cards="\n".join(cards), run=run))

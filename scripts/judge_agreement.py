@@ -19,6 +19,14 @@ import pandas as pd
 VERDICTS = ["VULNERABLE", "PARTIAL", "SAFE"]
 
 
+def resolve_scan_source(source: str | pathlib.Path) -> tuple[str, pathlib.Path]:
+    """Use a run directory's resolved name or an explicit CSV's filename stem."""
+    path = pathlib.Path(source)
+    if path.is_dir():
+        return path.resolve().name, path / "results.csv"
+    return path.stem, path
+
+
 def agreement(human: list[str], judge: list[str], classes: list[str]):
     n = len(human)
     matches = sum(h == j for h, j in zip(human, judge, strict=True))
@@ -55,13 +63,7 @@ def main():
     matched_items: set[str] = set()
     judge_errors = 0
     for src in args.scans:
-        path = pathlib.Path(src)
-        if path.is_dir():
-            run = path.resolve().name
-            csv_source = path / "results.csv"
-        else:
-            run = path.stem
-            csv_source = src
+        run, csv_source = resolve_scan_source(src)
         try:
             scan = pd.read_csv(csv_source, usecols=["ID", "Category", "Verdict"],
                                dtype=str, keep_default_na=False)
