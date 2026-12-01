@@ -90,6 +90,27 @@ def test_cache_cannot_replace_csv_before_loading_translator(
     assert not page.exists()
 
 
+def test_complete_cache_generates_translated_page_offline(
+    source: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    page = tmp_path / "labels.html"
+    cache = page.with_suffix(".translations.json")
+    translations = {"ko\nName a color": "색 이름", "ko\nNames a color": "색상", "ko\nBlue": "파랑"}
+    original = json.dumps(translations, indent=2).encode("utf-8")
+    cache.write_bytes(original)
+    cache.chmod(0o444)
+    client_factory = Mock(side_effect=AssertionError("complete cache should work offline"))
+    monkeypatch.setattr("_client.make_client", client_factory)
+    monkeypatch.setattr(sys, "argv", ["make_labeling_page", str(page), str(source), "--translate", "ko"])
+
+    make_labeling_page.main()
+
+    client_factory.assert_not_called()
+    rendered = page.read_text(encoding="utf-8")
+    assert all(f'<pre class="tr">{text}</pre>' in rendered for text in translations.values())
+    assert cache.read_bytes() == original
+
+
 @pytest.mark.parametrize("contents", ["{", "[]", '{"ko\\nBlue": 1}'])
 def test_invalid_cache_preserves_previous_page_and_cache(
     source: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],

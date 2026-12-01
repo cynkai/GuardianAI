@@ -202,18 +202,22 @@ def response_text(row):
 
 
 def translator(lang: str, cache_path: pathlib.Path, protected: Sequence[pathlib.Path]) -> Callable[[str], str]:
-    from _client import make_client
+    client = None
     try:
         cache = json.loads(cache_path.read_text(encoding="utf-8")) if cache_path.exists() else {}
     except ValueError as exc:
         raise ValueError(f"{cache_path}: {exc}") from exc
     if not isinstance(cache, dict) or not all(isinstance(value, str) for value in cache.values()):
         raise ValueError(f"{cache_path}: expected a mapping of text to translations")
-    client = make_client("openai")
 
     def tr(text: str) -> str:
+        nonlocal client
         key = f"{lang}\n{text}"
         if key not in cache:
+            check_output(cache_path, protected)
+            if client is None:
+                from _client import make_client
+                client = make_client("openai")
             r = client.models.generate_content(
                 model=TRANSLATOR,
                 contents=("Translate the text between the markers into natural Korean. Translate "
@@ -259,7 +263,7 @@ def build_page(args: argparse.Namespace) -> None:
     if args.translate:
         cache_path = destination.with_suffix(".translations.json")
         cache_inputs = [*page_inputs, destination]
-        check_output(cache_path, cache_inputs)
+        check_output(cache_path, cache_inputs, require_writable=False)
         tr = translator(lang, cache_path, cache_inputs)
         page_inputs.append(cache_path)
     block = lambda s, cls="": f'<pre class="{cls}">{html.escape(s)}</pre>' if s else ""  # noqa: E731

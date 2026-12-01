@@ -8,7 +8,7 @@ import stat
 import tempfile
 
 
-def check_output(path: Path, protected: Sequence[Path]) -> Path:
+def check_output(path: Path, protected: Sequence[Path], *, require_writable: bool = True) -> Path:
     """Resolve an output, including dangling symlinks, and check for file aliases."""
     destination = path.resolve()
     exists = destination.exists()
@@ -18,7 +18,7 @@ def check_output(path: Path, protected: Sequence[Path]) -> Path:
     if exists:
         if not destination.is_file():
             raise ValueError(f"{path}: output must be a regular file")
-        if not os.access(destination, os.W_OK):
+        if require_writable and not os.access(destination, os.W_OK):
             raise PermissionError(errno.EACCES, "Permission denied", str(path))
     return destination
 

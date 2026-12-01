@@ -139,4 +139,5 @@ older draft is available, the page offers a separate download for manual review.
 Give the HTML page and its optional `.translations.json` cache paths distinct
 from each other and from every source CSV. The generator checks for links to
 the same file before translating. Each completed translation is saved to the
-cache, so a retry reuses it even if saving the page failed.
+cache, so a retry reuses it even if saving the page failed. A complete cache
+lets you regenerate the translated page offline.
