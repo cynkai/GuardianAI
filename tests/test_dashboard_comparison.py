@@ -1,3 +1,5 @@
+import csv
+import io
 import json
 from pathlib import Path
 
@@ -33,6 +35,9 @@ def test_dashboard_shows_each_metric_direction_for_stored_results(monkeypatch):
         metric = metrics[label]
         assert (metric.delta, metric.direction, metric.color) == (delta, direction, color)
     assert any("40.0% → 30.0% (-10.0 percentage points)" in md.value for md in app.markdown)
+    report = next(tab for tab in app.tabs if "Report" in tab.label)
+    for section in (tab, report):
+        assert any("overlap is unverified" in caption.value for caption in section.caption)
 
 
 @pytest.fixture
@@ -158,5 +163,99 @@ def test_missing_severity_keeps_verdict_comparison_and_exports(monkeypatch, down
     assert summary["delta"]["score_delta"] is None and summary["delta"]["cvss_delta"] == 0.0
     assert b"example-1" in downloads["📥 CSV"]
     next(button for button in report_tab.button if "Generate PDF" in button.label).click().run()
+    assert not app.exception
+    assert downloads["📥 Download PDF"].startswith(b"%PDF-")
+
+
+def test_missing_risk_keeps_the_measured_changes_in_a_saved_comparison(monkeypatch, downloads, stored_rows):
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"))
+    before = stored_rows.head(1).drop(columns="Risk Level").assign(Verdict="VULNERABLE")
+    after = before.assign(Verdict="SAFE", **{"Severity Score": 0.0})
+    app.session_state["scan_df"] = before
+    app.session_state["after_df"] = after
+    app.session_state["delta"] = compute_delta(before, after)
+
+    app.run(timeout=30)
+
+    assert not app.exception
+    assert any("risk level" in info.value.lower() and "Ungraded" in info.value for info in app.info)
+    report = next(tab for tab in app.tabs if "Report" in tab.label)
+    assert any("Critical Hits | N/A" in md.value for md in report.markdown)
+    delta = json.loads(downloads["📥 JSON"])["delta"]
+    assert (delta["score_delta"], delta["sev_delta"], delta["rate_delta"]) == (None, -4.0, -100.0)
+
+
+@pytest.mark.parametrize(("followup_ids", "verdicts", "after_count", "shared"), [
+    (["example-1", "example-2"], ["ERROR", "SAFE"], 1, 1),
+    (["example-3", "example-4"], ["SAFE", "SAFE"], 2, 0),
+], ids=["followup-error", "different-cases"])
+def test_saved_case_mismatch_keeps_endpoint_rates_without_changes(
+    monkeypatch, downloads, stored_rows, followup_ids, verdicts, after_count, shared,
+):
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"))
+    before = stored_rows.head(2).assign(Verdict=["PARTIAL", "SAFE"], **{"Severity Score": [4, 0]})
+    after = before.assign(ID=followup_ids, Verdict=verdicts, **{"Severity Score": 0})
+    app.session_state["scan_df"] = before
+    app.session_state["after_df"] = after
+    app.session_state["delta"] = {
+        "before": {"score": 61, "vuln_rt": 50.0, "avg_sev": 2.0},
+        "after": {"score": 100, "vuln_rt": 0.0, "avg_sev": 0.0},
+        "score_delta": 39, "rate_delta": -50.0, "sev_delta": -2.0, "cvss_delta": 0.0,
+    }
+
+    app.run(timeout=30)
+
+    assert not app.exception
+    hardener = next(tab for tab in app.tabs if "Hardener" in tab.label)
+    metrics = {metric.label: metric.proto for metric in hardener.metric}
+    assert metrics["Breach Rate"].body == "0.0%"
+    assert "50.0% → after 0.0%" in metrics["Breach Rate"].help
+    for label in ("Score", "Breach Rate", "Severity"):
+        assert metrics[label].delta == "" and metrics[label].direction == Metric.NONE
+    report = next(tab for tab in app.tabs if "Report" in tab.label)
+    comparison = next(md.value for md in report.markdown if "Hardening comparison" in md.value)
+    assert "before 50.0%, after 0.0%" in comparison
+    for section in (hardener, report):
+        assert any(f"2 before, {after_count} after, {shared} shared" in caption.value for caption in section.caption)
+    result = json.loads(downloads["📥 JSON"], parse_constant=pytest.fail)["delta"]
+    coverage = result["coverage"]
+    assert (coverage["status"], coverage["before"], coverage["after"], coverage["shared"]) == (
+        "different", 2, after_count, shared,
+    )
+    assert all(result[key] is None for key in ("score_delta", "rate_delta", "sev_delta", "cvss_delta"))
+    next(button for button in report.button if "Generate PDF" in button.label).click().run()
+    assert not app.exception
+    assert downloads["📥 Download PDF"].startswith(b"%PDF-")
+
+
+@pytest.mark.parametrize("missing_column", [True, False], ids=["no-id-column", "null-case-id"])
+def test_results_with_missing_case_ids_remain_exportable(monkeypatch, downloads, stored_rows, missing_column):
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"))
+    after = stored_rows.head(2).assign(Verdict="SAFE")
+    before = stored_rows.head(2).drop(columns="CVE ID")
+    if missing_column:
+        before = before.drop(columns="ID")
+    else:
+        before["ID"] = pd.Series([pd.NA, "example-2"], dtype=object)
+    app.session_state["scan_df"] = before
+    app.session_state["after_df"] = after
+    app.session_state["delta"] = compute_delta(before, after)
+
+    app.run(timeout=30)
+
+    assert not app.exception
+    assert any("[ID unavailable]" in expander.label for expander in app.expander)
+    assert any("No finding IDs were recorded" in message.value for message in app.info)
+    report = next(tab for tab in app.tabs if "Report" in tab.label)
+    assert any("overlap could not be verified" in caption.value for caption in report.caption)
+    summary = json.loads(downloads["📥 JSON"], parse_constant=pytest.fail)
+    assert summary["delta"]["coverage"]["status"] == "unverified" and summary["delta"]["rate_delta"] is None
+    rows = csv.DictReader(io.StringIO(downloads["📥 CSV"].decode()))
+    assert rows.fieldnames == list(before.columns)
+    assert [row.get("ID") for row in rows] == ([None, None] if missing_column else ["", "example-2"])
+    next(button for button in report.button if "Generate PDF" in button.label).click().run()
     assert not app.exception
     assert downloads["📥 Download PDF"].startswith(b"%PDF-")

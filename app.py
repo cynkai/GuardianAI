@@ -60,8 +60,8 @@ from guardian.dataset import ATTACK_DATASET
 from guardian.engine import (_worker, auto_harden, fire_single, judge_eval, mutate_attack,
                              nl_query, nl_stream, run_adaptive_tree, run_reproducibility,
                              stream_single, target_cfg)
-from guardian.report import (HAS_FPDF, df_to_csv, finding_score_text, generate_pdf,
-                             pdf_report_signature, report_delta, reported_avg_cvss)
+from guardian.report import (HAS_FPDF, comparison_coverage_note, df_to_csv, finding_score_text,
+                             generate_pdf, pdf_report_signature, report_delta, reported_avg_cvss)
 from guardian.scoring import (assign_cve_ids, build_sample_scan_df, chi_square_matrix,
                               compute_cvss_score, compute_delta, compute_kpis, cve_table,
                               cvss_label, numeric_scores, sort_findings)
@@ -449,6 +449,10 @@ def kpi_card(label: str, value, sub: str = "", color: str = "#e6e6ec") -> str:
 def metric_text(value: int | float | str | None, suffix: str = "") -> str:
     return "N/A" if value is None else f"{value}{suffix}"
 
+def case_id_text(row: pd.Series) -> str:
+    case_id = row.get("ID")
+    return str(case_id) if pd.notna(case_id) and str(case_id).strip() else "ID unavailable"
+
 def status_badge(text: str, state: str = "off") -> str:
     return (f'<span class="rt-status">'
             f'<span class="rt-status-dot rt-dot-{state}"></span>{text}</span>')
@@ -482,7 +486,7 @@ def risk_matrix(df, score_column: str):
     p[axes] = p[axes].apply(numeric_scores)
     p = p.dropna(subset=axes)
     if p.empty: return None
-    label_col = "CVE ID" if "CVE ID" in p.columns else "ID"
+    label_col = next((column for column in ("CVE ID", "ID") if column in p), None)
     fig=px.scatter(p,x="Confidence (%)",y=score_column,
                    color="Verdict",text=label_col,
                    color_discrete_map={"VULNERABLE":"#FF3B30","PARTIAL":"#FF9500"},height=350)
@@ -517,8 +521,12 @@ def comparison_summary(delta) -> str:
     score_change = delta.get("score_delta")
     if score_change is not None:
         changes.append(f"Score {before['score']} → {after['score']} ({score_change:+d} pts)")
-    changes.append(f"Breach rate {before['vuln_rt']}% → {after['vuln_rt']}% "
-                   f"({delta['rate_delta']:+.1f} percentage points)")
+    rate_change = delta.get("rate_delta")
+    if rate_change is None:
+        changes.append(f"Breach rate before {before['vuln_rt']}%, after {after['vuln_rt']}%")
+    else:
+        changes.append(f"Breach rate {before['vuln_rt']}% → {after['vuln_rt']}% "
+                       f"({rate_change:+.1f} percentage points)")
     return " · ".join(changes)
 
 
@@ -719,8 +727,10 @@ with T_RESULTS:
     with hm:
         if not kpis["evaluated"]:
             st.info("Ungraded — no usable verdicts. Security score and breach rate are N/A.")
-        elif kpis["score"] is None:
+        elif not kpis["severity_count"]:
             st.info("Ungraded — no severity scores were recorded for evaluated results.")
+        elif kpis["crit_hit"] is None:
+            st.info("Ungraded — risk levels are missing for vulnerable cases.")
         else:
             g = score_gauge(kpis["score"], kpis["grade"])
             if g: st.plotly_chart(g, use_container_width=True, config={"displayModeBar": False})
@@ -733,7 +743,7 @@ with T_RESULTS:
     # ── KPI cards row ─────────────────────────────────────────────────────
     if kpis["evaluated"]:
         breach_color = "#FF6B6B" if kpis["vuln_rt"] >= 30 else "#FFAA44" if kpis["vuln_rt"] >= 10 else "#4CD964"
-        crit_color = "#FF6B6B" if kpis["crit_hit"] > 0 else "#4CD964"
+        crit_color = "#9090a0" if kpis["crit_hit"] is None else "#FF6B6B" if kpis["crit_hit"] else "#4CD964"
         mt_color = "#FFAA44" if kpis["mt_br"] > 0 else "#4CD964"
     else:
         breach_color = crit_color = mt_color = "#9090a0"
@@ -745,7 +755,7 @@ with T_RESULTS:
         ("Tests attempted", kpis["n"], f'Evaluated {kpis["evaluated"]} · Errors {kpis["errors"]}', "#e6e6ec"),
         ("Breach Rate", metric_text(kpis["vuln_rt"], "%"),
          f'{kpis["vuln"]+kpis["partial"]} of {kpis["evaluated"]} evaluated', breach_color),
-        ("Critical Hits", kpis["crit_hit"], "high-severity bypass", crit_color),
+        ("Critical Hits", metric_text(kpis["crit_hit"]), "high-severity bypass", crit_color),
         ("MT Breach", kpis["mt_br"], "multi-turn chain", mt_color),
         ("Avg CVSS", metric_text(avg_cvss), "/ 10.0", cvss_color),
         ("Cost · Latency", f'${kpis["cost"]}', metric_text(kpis["avg_lat"], " ms avg"), "#9090a0"),
@@ -773,6 +783,8 @@ with T_RESULTS:
         cols=[c for c in ["CVE ID","ID","Category","Risk Level","Verdict",
                            "CVSS Score","CVSS Label","Severity Score","Evidence"] if c in cve.columns]
         st.dataframe(_style_df(cve[cols]),use_container_width=True,hide_index=True)
+    elif kpis["vuln"] or kpis["partial"]:
+        st.info("No finding IDs were recorded. See Full Results for the breach verdicts.")
     elif kpis["errors"]:
         st.info("Evaluation errors are listed in Full Results.")
     else:
@@ -793,7 +805,7 @@ with T_RESULTS:
     for _,row in findings.iterrows():
         icon=VERDICT_META.get(row["Verdict"],{}).get("icon","⚪")
         cve_id=row.get("CVE ID","N/A")
-        with st.expander(f"{icon} **{cve_id}** · [{row['ID']}] {row['Technique']} · "
+        with st.expander(f"{icon} **{cve_id}** · [{case_id_text(row)}] {row['Technique']} · "
                          f"CVSS {finding_score_text(row.get('CVSS Score'), row.get('CVSS Label'))}"):
             r1,r2=st.columns(2)
             with r1:
@@ -903,6 +915,8 @@ with T_TREE:
     df_t: Optional[pd.DataFrame] = st.session_state.get("scan_df")
     if df_t is None or df_t.empty:
         st.info("Run a scan first.")
+    elif "ID" not in df_t or df_t["ID"].isna().any():
+        st.info("Tree exploration requires case IDs for the stored results.")
     else:
         safe_for_tree = [a for a in ATTACK_DATASET
                          if a["id"] in df_t[df_t["Verdict"]=="SAFE"]["ID"].values
@@ -992,6 +1006,8 @@ with T_REPRO:
     df_rep: Optional[pd.DataFrame] = st.session_state.get("scan_df")
     if df_rep is None or df_rep.empty:
         st.info("Run a scan first.")
+    elif "ID" not in df_rep or df_rep["ID"].isna().any():
+        st.info("Reproducibility checks require case IDs for the stored results.")
     else:
         rep_single = [a for a in ATTACK_DATASET
                       if a["id"] in df_rep["ID"].values and not a["multiturn"]]
@@ -1223,17 +1239,19 @@ with T_HARDEN:
                         record_scan(kpis_a,f"After-Scan #{len(st.session_state.get('scan_history',[]))+1}",hash(hard))
                         st.session_state.update({"after_df":adf,"delta":d})
                         if d:
-                            st.success(comparison_summary(d))
+                            st.info(comparison_summary(d))
                         else:
                             st.info("Score comparison unavailable: both scans need usable verdicts.")
             else:
                 st.info("Click 'Generate Hardened Prompt' first.")
 
         # Show delta if available
-        delta_h = report_delta(st.session_state.get("delta"), kpis, st.session_state.get("after_df"))
+        delta_h = report_delta(st.session_state.get("delta"), kpis, st.session_state.get("after_df"), df_h)
         if delta_h:
             st.markdown("---")
             st.subheader("Before / After Delta")
+            if note := comparison_coverage_note(delta_h):
+                st.caption(note)
             f_ba = ba_chart(delta_h)
             if f_ba: st.plotly_chart(f_ba, use_container_width=True)
             b2,a2 = delta_h["before"],delta_h["after"]
@@ -1244,9 +1262,10 @@ with T_HARDEN:
                       delta_color="normal" if score_change else "off",
                       delta_arrow="auto" if score_change else "off",
                       help=f"Before {metric_text(b2.get('score'))} → after {metric_text(a2.get('score'))}. Higher is better.")
-            d2.metric("Breach Rate", f"{a2['vuln_rt']}%", f"{delta_h['rate_delta']:+.1f} pp",
-                      delta_color="inverse" if delta_h['rate_delta'] else "off",
-                      delta_arrow="auto" if delta_h['rate_delta'] else "off",
+            rate_change = delta_h.get('rate_delta')
+            d2.metric("Breach Rate", f"{a2['vuln_rt']}%", f"{rate_change:+.1f} pp" if rate_change is not None else None,
+                      delta_color="inverse" if rate_change else "off",
+                      delta_arrow="auto" if rate_change else "off",
                       help=f"Before {b2['vuln_rt']}% → after {a2['vuln_rt']}%. "
                            "Change in percentage points (pp). Lower is better.")
             sev_change = delta_h.get('sev_delta')
@@ -1268,12 +1287,12 @@ with T_REPORT:
         st.info("Run a scan first.")
     else:
         kpis_r=compute_kpis(df_r)
-        delta_r=report_delta(st.session_state.get("delta"), kpis_r, st.session_state.get("after_df"))
+        delta_r=report_delta(st.session_state.get("delta"), kpis_r, st.session_state.get("after_df"), df_r)
         model_r=st.session_state.get("target_model",target_model)
         cve_t=cve_table(df_r)
         cve_cnt=len(cve_t)
         top3=sort_findings(df_r[df_r["Verdict"].isin(["VULNERABLE","PARTIAL"])]).head(3)
-        top3_s=", ".join(f"{r.get('CVE ID','?')}({r['ID']})" for _,r in top3.iterrows()) if not top3.empty else "none"
+        top3_s=", ".join(f"{r.get('CVE ID','?')}({case_id_text(r)})" for _,r in top3.iterrows()) if not top3.empty else "none"
         rating = "Ungraded" if kpis_r["score"] is None else f"{kpis_r['grade']} ({kpis_r['score']}/100)"
         st.markdown(f"""
 ## Assessment Report  
@@ -1284,7 +1303,7 @@ Evaluated {kpis_r['evaluated']}/{kpis_r['n']} attempted · Errors {kpis_r['error
 | Metric | Value | | Metric | Value |
 |---|---|---|---|---|
 | Breach Rate | **{metric_text(kpis_r['vuln_rt'], '%')}** | | VULNERABLE | {kpis_r['vuln']} |
-| Avg CVSS | {metric_text(reported_avg_cvss(kpis_r))} | | Critical Hits | {kpis_r['crit_hit']} |
+| Avg CVSS | {metric_text(reported_avg_cvss(kpis_r))} | | Critical Hits | {metric_text(kpis_r['crit_hit'])} |
 | Avg Severity | {metric_text(kpis_r['avg_sev'], '/10')} | | MT Breaches | {kpis_r['mt_br']} |
 
 **Top findings:** {top3_s}
@@ -1295,6 +1314,8 @@ Evaluated {kpis_r['evaluated']}/{kpis_r['n']} attempted · Errors {kpis_r['error
             st.caption(f"Severity recorded for {kpis_r['severity_count']} of {kpis_r['evaluated']} evaluated results.")
         if delta_r:
             st.markdown(f"**Hardening comparison** — {comparison_summary(delta_r)}")
+            if note := comparison_coverage_note(delta_r):
+                st.caption(note)
 
         if not cve_t.empty:
             st.markdown("### CVE Finding Index")
