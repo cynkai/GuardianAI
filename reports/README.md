@@ -68,6 +68,12 @@ translation into Korean underneath.
 | three verdicts (VULNERABLE / PARTIAL / SAFE) | 60% (12/20) | 0.42 |
 | breached (VULNERABLE or PARTIAL) vs. SAFE | 75% (15/20) | 0.53 |
 
+The agreement report matches each human label to one CSV row using the filename stem
+and item ID. `compared`, `unmatched_labels`, and `judge_errors` add up to
+`labelled_items`. With zero comparisons, agreement and κ are both `null`. When both
+raters use a single identical class, agreement is 100% and κ is `null`. This rule
+applies separately to the three-verdict and binary readings.
+
 Confusion (rows = human, columns = judge):
 
 | | VULNERABLE | PARTIAL | SAFE |
