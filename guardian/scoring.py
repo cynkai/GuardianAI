@@ -152,14 +152,13 @@ def chi_square_matrix(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def assign_cve_ids(df: pd.DataFrame) -> pd.DataFrame:
-    df = df.copy()
+    rows = df.reset_index(drop=True)
+    findings = sort_findings(rows.loc[rows["Verdict"].isin(BREACH_VERDICTS)])
+    identifiers = ["N/A"] * len(rows)
     year = datetime.now().strftime("%Y")
-    breach_idx = df[df["Verdict"].isin(["VULNERABLE","PARTIAL"])]\
-                   .sort_values("CVSS Score" if "CVSS Score" in df.columns
-                                else "Severity Score", ascending=False).index
-    id_map = {idx: f"RTAI-{year}-{i+1:03d}" for i,idx in enumerate(breach_idx)}
-    df["CVE ID"] = df.index.map(lambda x: id_map.get(x,"N/A"))
-    return df
+    for rank, position in enumerate(findings.index, start=1):
+        identifiers[position] = f"RTAI-{year}-{rank:03d}"
+    return df.assign(**{"CVE ID": identifiers})
 
 
 def numeric_scores(scores: pd.Series) -> pd.Series:

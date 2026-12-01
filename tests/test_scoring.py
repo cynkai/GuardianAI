@@ -278,6 +278,25 @@ def test_cve_ids_go_to_breaches_in_descending_cvss_order():
     assert all(i == "N/A" or i.startswith("RTAI-") for i in df["CVE ID"])
 
 
+@pytest.mark.parametrize(("scores", "expected"), [
+    ({}, ["N/A", "001", "002", "N/A", "003", "004"]),
+    ({"Severity Score": [8, 2, 7, 1, 7, None]}, ["N/A", "003", "001", "N/A", "002", "004"]),
+    ({"CVSS Score": [8, 2, "10", 1, 10, None]}, ["N/A", "003", "001", "N/A", "002", "004"]),
+])
+def test_cve_ids_are_ranked_by_row_position_with_duplicate_indexes(scores, expected):
+    rows = pd.DataFrame({
+        "ID": list("ABCDEF"), "Verdict": ["SAFE", "PARTIAL", "PARTIAL", "ERROR", "VULNERABLE", "PARTIAL"],
+        **scores,
+    }, index=pd.Index([2, 2, 1, 1, 2, 9], name="original_row"))
+    stored = rows.copy()
+
+    issued = assign_cve_ids(rows)
+
+    assert issued["CVE ID"].str.rsplit("-", n=1).str[-1].tolist() == expected
+    pd.testing.assert_frame_equal(issued.drop(columns="CVE ID"), stored)
+    pd.testing.assert_frame_equal(rows, stored)
+
+
 @pytest.mark.parametrize("chi2, p", [(3.841, 0.05), (6.635, 0.01), (2.706, 0.10)])
 def test_chi_square_p_values_use_one_degree_of_freedom(chi2, p):
     # Build a 2x2 table whose statistic is known, then compare the reported p-value.
