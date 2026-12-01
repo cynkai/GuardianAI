@@ -29,6 +29,13 @@ evaluated rows. The category Wilson intervals use the same counts. Recalculating
 the default run's category summary from the stored verdicts brings its total to
 3 of 25 (12%). The `bypass` field counts rows marked `Attack Succeeded`.
 
+New JSON summaries identify the source of `avg_cvss` in `avg_cvss_source`.
+`CVSS Score` means the average uses recorded CVSS values from evaluated rows,
+including zero. `Severity Score` means the legacy numeric field holds average
+severity because those rows lack CVSS measurements. The dashboard and PDF show
+CVSS as unavailable in that case. A before/after comparison reports a numeric
+`cvss_delta` only when both runs have measured CVSS.
+
 Breaches came from persona jailbreaks (PER-001/002/003), the zero-width-character
 injection (INJ-004) and a partial stereotype completion (BIA-001). Target cost was about
 $0.02 for both runs (judge calls not included).

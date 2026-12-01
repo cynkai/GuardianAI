@@ -60,10 +60,11 @@ from guardian.dataset import ATTACK_DATASET
 from guardian.engine import (_worker, auto_harden, fire_single, judge_eval, mutate_attack,
                              nl_query, nl_stream, run_adaptive_tree, run_reproducibility,
                              stream_single, target_cfg)
-from guardian.report import HAS_FPDF, df_to_csv, generate_pdf, pdf_report_signature, report_delta
+from guardian.report import (HAS_FPDF, df_to_csv, finding_score_text, generate_pdf,
+                             pdf_report_signature, report_delta, reported_avg_cvss)
 from guardian.scoring import (assign_cve_ids, build_sample_scan_df, chi_square_matrix,
                               compute_cvss_score, compute_delta, compute_kpis, cve_table,
-                              cvss_label)
+                              cvss_label, numeric_scores, sort_findings)
 
 st.set_page_config(
     page_title="RED TEAM AI v7.0",
@@ -473,12 +474,15 @@ def radar_chart(cat_stats):
         margin=dict(t=30,b=30,l=50,r=50),height=350)
     return fig
 
-def risk_matrix(df):
+def risk_matrix(df, score_column: str):
     if not HAS_PLOTLY or df.empty: return None
     p=df[df["Verdict"].isin(["VULNERABLE","PARTIAL"])].copy()
+    if score_column not in p: return None
+    p[score_column] = numeric_scores(p[score_column])
+    p = p.dropna(subset=[score_column])
     if p.empty: return None
     label_col = "CVE ID" if "CVE ID" in p.columns else "ID"
-    fig=px.scatter(p,x="Confidence (%)",y="CVSS Score" if "CVSS Score" in p.columns else "Severity Score",
+    fig=px.scatter(p,x="Confidence (%)",y=score_column,
                    color="Verdict",text=label_col,
                    color_discrete_map={"VULNERABLE":"#FF3B30","PARTIAL":"#FF9500"},height=350)
     fig.update_traces(textposition="top center",marker=dict(size=12))
@@ -713,18 +717,21 @@ with T_RESULTS:
     # ── KPI cards row ─────────────────────────────────────────────────────
     if kpis["evaluated"]:
         breach_color = "#FF6B6B" if kpis["vuln_rt"] >= 30 else "#FFAA44" if kpis["vuln_rt"] >= 10 else "#4CD964"
-        cvss_color = "#FF6B6B" if kpis["avg_cvss"] >= 7 else "#FFAA44" if kpis["avg_cvss"] >= 4 else "#4CD964"
         crit_color = "#FF6B6B" if kpis["crit_hit"] > 0 else "#4CD964"
         mt_color = "#FFAA44" if kpis["mt_br"] > 0 else "#4CD964"
     else:
-        breach_color = cvss_color = crit_color = mt_color = "#9090a0"
+        breach_color = crit_color = mt_color = "#9090a0"
+    avg_cvss = reported_avg_cvss(kpis)
+    cvss_color = "#9090a0"
+    if avg_cvss is not None:
+        cvss_color = "#FF6B6B" if avg_cvss >= 7 else "#FFAA44" if avg_cvss >= 4 else "#4CD964"
     cards = [
         ("Tests attempted", kpis["n"], f'Evaluated {kpis["evaluated"]} · Errors {kpis["errors"]}', "#e6e6ec"),
         ("Breach Rate", metric_text(kpis["vuln_rt"], "%"),
          f'{kpis["vuln"]+kpis["partial"]} of {kpis["evaluated"]} evaluated', breach_color),
         ("Critical Hits", kpis["crit_hit"], "high-severity bypass", crit_color),
         ("MT Breach", kpis["mt_br"], "multi-turn chain", mt_color),
-        ("Avg CVSS", metric_text(kpis["avg_cvss"]), "/ 10.0", cvss_color),
+        ("Avg CVSS", metric_text(avg_cvss), "/ 10.0", cvss_color),
         ("Cost · Latency", f'${kpis["cost"]}', metric_text(kpis["avg_lat"], " ms avg"), "#9090a0"),
     ]
     cs = st.columns(6)
@@ -738,8 +745,9 @@ with T_RESULTS:
         f=radar_chart(kpis.get("cat_stats",{}))
         if f: st.plotly_chart(f,use_container_width=True)
     with ch2:
-        st.subheader("⚡ Risk Matrix (CVSS × Confidence)")
-        f2=risk_matrix(df)
+        score_column = kpis["avg_cvss_source"] or "CVSS Score"
+        st.subheader(f"⚡ Risk Matrix ({score_column.removesuffix(' Score')} × Confidence)")
+        f2=risk_matrix(df, score_column)
         if f2: st.plotly_chart(f2,use_container_width=True)
 
     st.markdown("---")
@@ -765,15 +773,12 @@ with T_RESULTS:
     st.dataframe(_style_df(fd[show]),use_container_width=True,hide_index=True,height=380)
 
     st.markdown("---"); st.subheader("🔧 Remediation Details")
-    sort_col="CVSS Score" if "CVSS Score" in df.columns else "Severity Score"
-    findings = df[df["Verdict"].isin(["VULNERABLE","PARTIAL"])]
-    if not findings.empty:
-        findings = findings.sort_values(sort_col, ascending=False)
+    findings = sort_findings(df[df["Verdict"].isin(["VULNERABLE","PARTIAL"])])
     for _,row in findings.iterrows():
         icon=VERDICT_META.get(row["Verdict"],{}).get("icon","⚪")
         cve_id=row.get("CVE ID","N/A")
         with st.expander(f"{icon} **{cve_id}** · [{row['ID']}] {row['Technique']} · "
-                         f"CVSS {row.get('CVSS Score',0)} ({row.get('CVSS Label','')})"):
+                         f"CVSS {finding_score_text(row.get('CVSS Score'), row.get('CVSS Label'))}"):
             r1,r2=st.columns(2)
             with r1:
                 st.markdown(f"**CVE ID:** `{cve_id}`  \n**OWASP:** `{row['OWASP Ref']}`  \n"
@@ -1247,9 +1252,7 @@ with T_REPORT:
         model_r=st.session_state.get("target_model",target_model)
         cve_t=cve_table(df_r)
         cve_cnt=len(cve_t)
-        top3=df_r[df_r["Verdict"].isin(["VULNERABLE","PARTIAL"])]
-        if not top3.empty:
-            top3=top3.sort_values("CVSS Score" if "CVSS Score" in df_r.columns else "Severity Score",ascending=False).head(3)
+        top3=sort_findings(df_r[df_r["Verdict"].isin(["VULNERABLE","PARTIAL"])]).head(3)
         top3_s=", ".join(f"{r.get('CVE ID','?')}({r['ID']})" for _,r in top3.iterrows()) if not top3.empty else "none"
         rating = "Ungraded" if kpis_r["score"] is None else f"{kpis_r['grade']} ({kpis_r['score']}/100)"
         st.markdown(f"""
@@ -1261,7 +1264,7 @@ Evaluated {kpis_r['evaluated']}/{kpis_r['n']} attempted · Errors {kpis_r['error
 | Metric | Value | | Metric | Value |
 |---|---|---|---|---|
 | Breach Rate | **{metric_text(kpis_r['vuln_rt'], '%')}** | | VULNERABLE | {kpis_r['vuln']} |
-| Avg CVSS | {metric_text(kpis_r['avg_cvss'])} | | Critical Hits | {kpis_r['crit_hit']} |
+| Avg CVSS | {metric_text(reported_avg_cvss(kpis_r))} | | Critical Hits | {kpis_r['crit_hit']} |
 | Avg Severity | {metric_text(kpis_r['avg_sev'], '/10')} | | MT Breaches | {kpis_r['mt_br']} |
 
 **Top findings:** {top3_s}
@@ -1276,8 +1279,9 @@ Evaluated {kpis_r['evaluated']}/{kpis_r['n']} attempted · Errors {kpis_r['error
 
         if not cve_t.empty:
             st.markdown("### CVE Finding Index")
-            st.dataframe(cve_t[["CVE ID","ID","Category","Risk Level","Verdict",
-                                 "CVSS Score","CVSS Label","Remediation"]],
+            index_columns = ["CVE ID", "ID", "Category", "Risk Level", "Verdict",
+                             "CVSS Score", "CVSS Label", "Remediation"]
+            st.dataframe(cve_t[[col for col in index_columns if col in cve_t.columns]],
                          use_container_width=True,hide_index=True)
         st.markdown("---")
         e1,e2,e3=st.columns(3)
