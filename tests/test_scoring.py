@@ -1,3 +1,4 @@
+import json
 import math
 
 import pandas as pd
@@ -100,6 +101,7 @@ def test_kpis_leave_assessment_unavailable_when_all_attempts_error():
     assert (k["n"], k["evaluated"], k["errors"], k["avg_lat"], k["cost"]) == (2, 0, 2, 1000, 0.04)
     assert all(k[key] is None for key in ("score", "grade", "vuln_rt", "avg_sev", "avg_cvss", "avg_conf"))
     assert k["avg_cvss_source"] is None
+    assert k["severity_count"] == 0
     assert all(k[key] == 0 for key in ("vuln", "partial", "safe", "bypass", "crit_hit", "mt_br"))
     assert k["cat_stats"] == {}
 
@@ -128,6 +130,42 @@ def test_kpis_average_only_recorded_cvss_on_evaluated_rows(recorded, expected):
 
     assert (kpis["avg_cvss"], kpis["avg_cvss_source"]) == (expected, "CVSS Score")
     assert kpis["avg_sev"] == 8.0
+
+
+@pytest.mark.parametrize("missing_column", [True, False])
+def test_missing_severity_preserves_assessment_without_grading(missing_column: bool):
+    df = scan([("A", "PARTIAL", "LOW", 0.0, float("inf")), ("A", "SAFE", "LOW", None, " "),
+               ("B", "ERROR", "LOW", 9.0, 5.0)])
+    df = df.drop(columns="Confidence (%)")
+    if missing_column:
+        df = df.drop(columns="Severity Score")
+
+    k = compute_kpis(df)
+
+    assert (k["n"], k["evaluated"], k["errors"], k["severity_count"]) == (3, 2, 1, 0)
+    assert (k["avg_sev"], k["score"], k["grade"], k["avg_conf"]) == (None, None, None, None)
+    assert (k["avg_cvss"], k["avg_cvss_source"], k["vuln_rt"]) == (0.0, "CVSS Score", 50.0)
+    assert k["cat_stats"]["A"]["n"] == 2
+    assert json.loads(json.dumps(k, allow_nan=False)) == k
+
+
+def test_partial_severity_uses_measured_evaluated_rows_for_grade_and_legacy_proxy():
+    df = scan([("A", "SAFE", "LOW", None, value) for value in ["0", "4", pd.NA, "unknown"]]
+              + [("B", "ERROR", "LOW", 9.0, 10.0)])
+    df["Confidence (%)"] = ["0", "80", None, "-inf", "100"]
+
+    k = compute_kpis(df)
+
+    assert (k["severity_count"], k["evaluated"], k["avg_sev"], k["avg_conf"]) == (2, 4, 2.0, 40.0)
+    assert (k["score"], k["grade"], k["avg_cvss"], k["avg_cvss_source"]) == (96, "A", 2.0, "Severity Score")
+
+
+def test_unmeasured_cvss_and_severity_leave_source_unknown():
+    df = scan([("A", "SAFE", "LOW", None, pd.NA)])
+    df["Confidence (%)"] = [float("nan")]
+    k = compute_kpis(df)
+    assert (k["avg_cvss"], k["avg_cvss_source"], k["avg_conf"]) == (None, None, None)
+    assert json.loads(json.dumps(k, allow_nan=False)) == k
 
 
 @pytest.mark.parametrize("include_evaluated", [False, True])
@@ -205,6 +243,21 @@ def test_cvss_comparison_preserves_other_deltas_when_an_endpoint_uses_severity(b
     assert comparison["after"]["avg_cvss_source"] == ("CVSS Score" if after_cvss else "Severity Score")
     assert comparison["cvss_delta"] is None
     assert (comparison["score_delta"], comparison["rate_delta"], comparison["sev_delta"]) == (2, 0, -1)
+
+
+@pytest.mark.parametrize(("before_sev", "after_sev"), [(None, "0"), ("0", None), (None, None)])
+def test_comparison_keeps_independent_changes_without_severity(before_sev: str | None, after_sev: str | None):
+    before = scan([("A", "SAFE", "LOW", 0.0, before_sev)])
+    after = scan([("A", "PARTIAL", "LOW", 3.0, after_sev)])
+
+    delta = compute_delta(before, after)
+
+    assert (delta["score_delta"], delta["sev_delta"]) == (None, None)
+    assert (delta["rate_delta"], delta["cvss_delta"]) == (100.0, 3.0)
+    for endpoint, severity, zero_score in [("before", before_sev, 100), ("after", after_sev, 30)]:
+        assert delta[endpoint]["severity_count"] == int(severity is not None)
+        assert delta[endpoint]["score"] == (None if severity is None else zero_score)
+    assert json.loads(json.dumps(delta, allow_nan=False)) == delta
 
 
 @pytest.mark.parametrize("before_assessed, after_assessed", [(False, True), (True, False), (False, False)])
