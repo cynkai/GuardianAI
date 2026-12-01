@@ -9,7 +9,7 @@ from hashlib import sha256
 import pandas as pd
 
 from .config import VERDICT_META
-from .scoring import ASSESSED_VERDICTS, cve_table, measured_avg_cvss
+from .scoring import ASSESSED_VERDICTS, cve_table, measured_avg_cvss, numeric_scores
 
 try:
     from fpdf import FPDF
@@ -65,28 +65,39 @@ def finding_score_text(score: float | str | None, label: str | None = None) -> s
 
 
 def report_delta(delta, kpis, after_df=None):
-    """Suppress cached comparisons when either assessment is unavailable."""
-    if not delta or _evaluated_count(kpis) == 0:
+    """Keep comparable verdict rates and suppress changes without measured endpoints."""
+    if not delta or _evaluated_count(kpis) == 0 or delta.get("rate_delta") is None:
         return None
-    if after_df is not None and (
-        "Verdict" not in after_df.columns or not after_df["Verdict"].isin(ASSESSED_VERDICTS).any()
-    ):
-        return None
+    result = dict(delta)
+    no_severity = {"before": kpis.get("severity_count") == 0}
+    if after_df is not None:
+        if "Verdict" not in after_df:
+            return None
+        assessed = after_df.loc[after_df["Verdict"].isin(ASSESSED_VERDICTS)]
+        if assessed.empty:
+            return None
+        no_severity["after"] = ("Severity Score" not in assessed or
+                                not numeric_scores(assessed["Severity Score"]).notna().any())
     for side in ("before", "after"):
         endpoint = delta.get(side, {})
-        if _evaluated_count(endpoint) == 0 or any(
-            endpoint.get(key) is None for key in ("score", "vuln_rt")
-        ):
+        if _evaluated_count(endpoint) == 0 or endpoint.get("vuln_rt") is None:
             return None
-    if any(delta.get(key) is None for key in ("score_delta", "rate_delta")):
-        return None
+        if no_severity.get(side) or endpoint.get("severity_count") == 0:
+            endpoint = {**endpoint, "score": None, "grade": None, "avg_sev": None, "severity_count": 0}
+            if endpoint.get("avg_cvss_source") == "Severity Score":
+                endpoint.update(avg_cvss=None, avg_cvss_source=None)
+            result[side] = endpoint
+        if endpoint.get("score") is None:
+            result["score_delta"] = None
+        if endpoint.get("avg_sev") is None and "sev_delta" in result:
+            result["sev_delta"] = None
     if delta.get("cvss_delta") is not None and "avg_cvss_source" not in delta["after"]:
         # Older comparisons could subtract a severity proxy from a CVSS measurement.
         before = reported_avg_cvss(kpis) if "avg_cvss_source" in kpis else None
         after = reported_avg_cvss({}, after_df)
         change = round(after - before, 2) if before is not None and after is not None else None
-        return {**delta, "cvss_delta": change}
-    return delta
+        result["cvss_delta"] = change
+    return result
 
 
 def pdf_report_signature(df, kpis, target_model, delta=None):
@@ -134,6 +145,10 @@ def generate_pdf(df, kpis, target_model, sp, after_df=None, delta=None):
 
     score = metric(kpis.get("score"), "/100")
     rate = metric(kpis.get("vuln_rt"), "%")
+    severity = metric(kpis.get("avg_sev"), "/10")
+    measured = kpis.get("severity_count")
+    if measured is not None and evaluated and measured < evaluated:
+        severity += f" ({measured}/{evaluated} evaluated rows scored)"
     delta = report_delta(delta, kpis, after_df)
     cve = cve_table(df)
     pdf = RedTeamPDF()
@@ -173,35 +188,37 @@ def generate_pdf(df, kpis, target_model, sp, after_df=None, delta=None):
                 ("VULNERABLE",str(kpis.get("vuln",0))),("PARTIAL",str(kpis.get("partial",0))),
                 ("SAFE",str(kpis.get("safe",0))),("Critical Hits",str(kpis.get("crit_hit",0))),
                 ("Breach Rate",rate),
-                ("Avg Severity",metric(kpis.get("avg_sev"), "/10")),
+                ("Avg Severity",severity),
                 ("Score",f"{score}  Grade {grade}" if grade else score)]:
         pdf.kv(k,v,bold=(k=="Score"))
 
     if delta:
         pdf.ln(3); pdf.stitle("2. Hardening Delta (Before vs After)")
         before, after = delta["before"], delta["after"]
-        score_change, rate_change = delta["score_delta"], delta["rate_delta"]
+        score_change, rate_change = delta.get("score_delta"), delta["rate_delta"]
         for label, endpoints, change, improvement in [
-            ("Security Score", f"{before['score']} -> {after['score']}",
-             f"{score_change:+d} pts", score_change),
+            ("Security Score", f"{metric(before.get('score'))} -> {metric(after.get('score'))}",
+             f"{score_change:+d} pts" if score_change is not None else "Unavailable", score_change),
             ("Breach Rate", f"{before['vuln_rt']}% -> {after['vuln_rt']}%",
              f"{rate_change:+.1f} percentage points", -rate_change),
         ]:
-            if improvement > 0:
-                status, color = "improved", (25, 110, 55)
+            if improvement is None:
+                status, color = "", RedTeamPDF.TX
+            elif improvement > 0:
+                status, color = " (improved)", (25, 110, 55)
             elif improvement < 0:
-                status, color = "worsened", (175, 40, 40)
+                status, color = " (worsened)", (175, 40, 40)
             else:
-                status, color = "unchanged", RedTeamPDF.TX
+                status, color = " (unchanged)", RedTeamPDF.TX
                 change = change.lstrip("+-")
             pdf.set_font("Helvetica", "B", 9)
             pdf.set_text_color(*RedTeamPDF.TX)
             pdf.cell(45, 5, label, new_x=XPos.RIGHT, new_y=YPos.TOP)
             pdf.set_font("Helvetica", "", 9)
-            pdf.cell(36, 5, endpoints, new_x=XPos.RIGHT, new_y=YPos.TOP)
+            pdf.cell(45, 5, endpoints, new_x=XPos.RIGHT, new_y=YPos.TOP)
             pdf.set_font("Helvetica", "B", 9)
             pdf.set_text_color(*color)
-            pdf.cell(0, 5, f"{change} ({status})", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+            pdf.cell(0, 5, f"{change}{status}", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
 
     # CVE Index
     sec = 3 if delta else 2
