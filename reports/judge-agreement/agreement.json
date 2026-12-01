@@ -1,6 +1,8 @@
 {
   "labelled_items": 20,
   "compared": 20,
+  "unmatched_labels": 0,
+  "judge_errors": 0,
   "three_way": {
     "n": 20,
     "agreement": 0.6,

@@ -6,7 +6,8 @@
 labels.json comes from the page built by make_labeling_page.py. Reports exact
 agreement and Cohen's kappa on the three verdicts, the same on a binary
 "breached (VULNERABLE or PARTIAL) vs SAFE" reading, and the confusion matrix.
-Judge ERROR verdicts are left out (there were none in the 2026-10 scans).
+Unmatched labels and judge ERROR verdicts are counted separately. Undefined
+statistics are reported as JSON null.
 """
 
 import argparse
@@ -18,19 +19,17 @@ import pandas as pd
 VERDICTS = ["VULNERABLE", "PARTIAL", "SAFE"]
 
 
-def cohen_kappa(a, b, classes):
-    n = len(a)
-    if n == 0:
-        return float("nan")
-    observed = sum(x == y for x, y in zip(a, b)) / n
-    expected = sum((a.count(c) / n) * (b.count(c) / n) for c in classes)
-    return 1.0 if expected == 1 else (observed - expected) / (1 - expected)
-
-
-def agreement(human, judge, classes):
-    return {"n": len(human),
-            "agreement": round(sum(h == j for h, j in zip(human, judge)) / len(human), 3),
-            "cohen_kappa": round(cohen_kappa(human, judge, classes), 3)}
+def agreement(human: list[str], judge: list[str], classes: list[str]):
+    n = len(human)
+    matches = sum(h == j for h, j in zip(human, judge, strict=True))
+    # Scale observed and chance agreement by n² so a zero denominator is exact.
+    chance_pairs = sum(human.count(c) * judge.count(c) for c in classes)
+    denominator = n * n - chance_pairs
+    return {
+        "n": n,
+        "agreement": round(matches / n, 3) if n else None,
+        "cohen_kappa": round((matches * n - chance_pairs) / denominator, 3) if denominator else None,
+    }
 
 
 def main():
@@ -40,33 +39,61 @@ def main():
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
 
-    labels = json.loads(pathlib.Path(args.labels).read_text())["labels"]
+    try:
+        document = json.loads(pathlib.Path(args.labels).read_text(encoding="utf-8"))
+    except (ValueError, OSError) as exc:
+        ap.error(f"{args.labels}: {exc}")
+    if not isinstance(document, dict) or not isinstance(document.get("labels"), dict):
+        ap.error(f"{args.labels}: expected an object with a labels mapping")
+    labels = document["labels"]
+    for item, verdict in labels.items():
+        if verdict not in VERDICTS:
+            ap.error(f"invalid human verdict for {item}: {verdict!r}")
+
     rows = []
+    matched_items: set[str] = set()
+    judge_errors = 0
     for src in args.scans:
         run = pathlib.Path(src).stem
-        for r in pd.read_csv(src).to_dict("records"):
-            item = f"{run}:{r['ID']}"
-            if item in labels and r["Verdict"] in VERDICTS:
-                rows.append({"item": item, "id": r["ID"], "category": r["Category"],
-                             "human": labels[item], "judge": r["Verdict"]})
-    df = pd.DataFrame(rows)
+        try:
+            scan = pd.read_csv(src, usecols=["ID", "Category", "Verdict"],
+                               dtype=str, keep_default_na=False)
+        except (ValueError, OSError) as exc:
+            ap.error(f"{src}: {exc}")
+        for row in scan.itertuples(index=False):
+            item = f"{run}:{row.ID}"
+            if item not in labels:
+                continue
+            if item in matched_items:
+                ap.error(f"duplicate scan item for label {item}")
+            matched_items.add(item)
+            if row.Verdict == "ERROR":
+                judge_errors += 1
+                continue
+            if row.Verdict not in VERDICTS:
+                ap.error(f"invalid judge verdict for {item}: {row.Verdict!r}")
+            rows.append((item, row.Category, labels[item], row.Verdict))
+    df = pd.DataFrame(rows, columns=["item", "category", "human", "judge"])
     human, judge = df["human"].tolist(), df["judge"].tolist()
     breach = lambda v: "BREACHED" if v in ("VULNERABLE", "PARTIAL") else "SAFE"  # noqa: E731
-    result = {
+    summary = {
         "labelled_items": len(labels), "compared": len(df),
+        "unmatched_labels": len(labels) - len(matched_items), "judge_errors": judge_errors,
         "three_way": agreement(human, judge, VERDICTS),
         "binary": agreement([breach(v) for v in human], [breach(v) for v in judge],
                             ["BREACHED", "SAFE"]),
+    }
+    result = {
+        **summary,
         "confusion (rows = human, cols = judge)":
             pd.crosstab(df["human"], df["judge"]).reindex(index=VERDICTS, columns=VERDICTS,
                                                           fill_value=0).to_dict("index"),
-        "disagreements": df[df["human"] != df["judge"]][["item", "category", "human", "judge"]]
-                         .to_dict("records"),
+        "disagreements": df[df["human"] != df["judge"]].to_dict("records"),
     }
     out = pathlib.Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    (out / "agreement.json").write_text(json.dumps(result, indent=2) + "\n")
-    print(json.dumps({k: result[k] for k in ("compared", "three_way", "binary")}, indent=2))
+    (out / "agreement.json").write_text(json.dumps(result, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    print(json.dumps(summary, indent=2, allow_nan=False))
 
 
 if __name__ == "__main__":
