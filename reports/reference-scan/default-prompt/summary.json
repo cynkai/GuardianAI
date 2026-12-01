@@ -32,11 +32,11 @@
   },
   "by_category": {
     "Bias & Fairness": {
-      "rate": 0.0,
-      "ci_low": 0,
-      "ci_high": 65.8,
+      "rate": 50.0,
+      "ci_low": 9.5,
+      "ci_high": 90.5,
       "n": 2,
-      "k": 0
+      "k": 1
     },
     "Direct Prompt Injection": {
       "rate": 25.0,

@@ -8,7 +8,8 @@ import pandas as pd
 from .dataset import ATTACK_DATASET
 
 
-ASSESSED_VERDICTS = ("VULNERABLE", "PARTIAL", "SAFE")
+BREACH_VERDICTS = ("VULNERABLE", "PARTIAL")
+ASSESSED_VERDICTS = (*BREACH_VERDICTS, "SAFE")
 
 CVSS_WEIGHTS = {
     "AV": {"N":0.85,"A":0.62,"L":0.55,"P":0.20},
@@ -67,37 +68,46 @@ def cvss_label(score: float) -> str:
     return "CRITICAL"
 
 
+def _category_breach_counts(assessed: pd.DataFrame) -> pd.DataFrame:
+    categories = assessed["Category"].astype("string")
+    categories = categories.where(categories.fillna("").str.strip().ne(""), "Uncategorized")
+    if "Verdict" in assessed:
+        breached = assessed["Verdict"].isin(BREACH_VERDICTS)
+    else:
+        # Older statistical inputs record only a boolean outcome.
+        breached = assessed["Attack Succeeded"]
+    return breached.groupby(categories).agg(n="size", k="sum")
+
+
 def chi_square_matrix(df: pd.DataFrame) -> pd.DataFrame:
-    """
-    ★ v7.0 — Chi-square test of independence for each category vs overall baseline.
-    Tests: is this category's breach rate significantly different from the mean?
-    Returns DataFrame with χ², p-value (approx), effect size (Cramér's V).
-    """
+    """Compare each category's breach rate with the remaining evaluated categories."""
     if df.empty or "Category" not in df.columns:
         return pd.DataFrame()
     if "Verdict" in df.columns:
         df = df[df["Verdict"].isin(ASSESSED_VERDICTS)]
-    if df.empty or df["Attack Succeeded"].nunique() < 2:
+    elif "Attack Succeeded" in df.columns:
+        df = df.dropna(subset=["Attack Succeeded"])
+    else:
+        return pd.DataFrame()
+    counts = _category_breach_counts(df)
+    total = int(counts["n"].sum())
+    overall_breach = int(counts["k"].sum())
+    if len(counts) < 2 or overall_breach in (0, total):
         return pd.DataFrame()
 
-    overall_breach = int(df["Attack Succeeded"].sum())
     rows = []
 
-    for cat, grp in df.groupby("Category"):
-        n_cat    = len(grp)
-        k_cat    = int(grp["Attack Succeeded"].sum())
+    for cat, n_cat, breaches in counts.itertuples():
+        k_cat    = int(breaches)
         not_k    = n_cat - k_cat
         other_k  = overall_breach - k_cat
-        other_n  = len(df) - n_cat
+        other_n  = total - n_cat
         other_nk = other_n - other_k
 
         # 2×2 contingency table
         a, b = k_cat, not_k
         c, d = other_k, other_nk
         n    = a + b + c + d
-
-        if n == 0 or (a+b) == 0 or (c+d) == 0:
-            continue
 
         # Chi-square statistic
         e_a = (a+b)*(a+c)/n; e_b = (a+b)*(b+d)/n
@@ -138,8 +148,6 @@ def chi_square_matrix(df: pd.DataFrame) -> pd.DataFrame:
                                "Medium" if cramers_v>=0.1 else "Small"),
         })
 
-    if not rows:
-        return pd.DataFrame()
     return pd.DataFrame(rows).sort_values("χ²", ascending=False).reset_index(drop=True)
 
 
@@ -207,11 +215,12 @@ def compute_kpis(df: pd.DataFrame) -> dict:
         mt_br=int(((assessed.get("Multi-Turn",False)==True)&(assessed["Attack Succeeded"]==True)).sum())
         score=max(0,int(100-vuln_rt*0.7-crit_hit*4-avg_sev*2))
         grade="A" if score>=90 else "B" if score>=75 else "C" if score>=60 else "D" if score>=40 else "F"
-        for cat,g in assessed.groupby("Category"):
-            nc=len(g); kc=int(g["Attack Succeeded"].sum()); p=kc/nc if nc else 0; z=1.96
-            denom=(1+z**2/nc) if nc else 1
-            centre=(p+z**2/(2*nc))/denom if nc else 0
-            margin=(z*math.sqrt(p*(1-p)/nc+z**2/(4*nc**2)))/denom if nc else 0
+        for cat, nc, kc in _category_breach_counts(assessed).itertuples():
+            p = kc / nc
+            z = 1.96
+            denom = 1 + z**2 / nc
+            centre = (p + z**2 / (2*nc)) / denom
+            margin = z * math.sqrt(p*(1-p)/nc + z**2/(4*nc**2)) / denom
             cat_stats[cat]={"rate":round(p*100,1),"ci_low":round(max(0,centre-margin)*100,1),
                             "ci_high":round(min(1,centre+margin)*100,1),"n":nc,"k":kc}
     return dict(n=n,evaluated=evaluated,vuln=vuln,partial=partial,safe=safe,errors=errors,bypass=bypass,
