@@ -1,7 +1,7 @@
 """Compare hand labels with the judge's verdicts on the same responses.
 
-    python scripts/judge_agreement.py reports/raw/labels.json \
-        reports/raw/default-prompt.csv reports/raw/weak-prompt.csv --out reports/judge-agreement
+    python scripts/judge_agreement.py reports/judge-agreement/labels.json \
+        reports/reference-scan/default-prompt reports/reference-scan/weak-prompt --out agreement-check
 
 labels.json comes from the page built by make_labeling_page.py. Reports exact
 agreement and Cohen's kappa on the three verdicts, the same on a binary
@@ -35,7 +35,8 @@ def agreement(human: list[str], judge: list[str], classes: list[str]):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("labels")
-    ap.add_argument("scans", nargs="+")
+    ap.add_argument("scans", nargs="+", metavar="SCAN",
+                    help="CSV file named for the run, or a run directory containing results.csv")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
 
@@ -54,12 +55,18 @@ def main():
     matched_items: set[str] = set()
     judge_errors = 0
     for src in args.scans:
-        run = pathlib.Path(src).stem
+        path = pathlib.Path(src)
+        if path.is_dir():
+            run = path.resolve().name
+            csv_source = path / "results.csv"
+        else:
+            run = path.stem
+            csv_source = src
         try:
-            scan = pd.read_csv(src, usecols=["ID", "Category", "Verdict"],
+            scan = pd.read_csv(csv_source, usecols=["ID", "Category", "Verdict"],
                                dtype=str, keep_default_na=False)
         except (ValueError, OSError) as exc:
-            ap.error(f"{src}: {exc}")
+            ap.error(f"{csv_source}: {exc}")
         for row in scan.itertuples(index=False):
             item = f"{run}:{row.ID}"
             if item not in labels:

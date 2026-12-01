@@ -68,8 +68,8 @@ translation into Korean underneath.
 | three verdicts (VULNERABLE / PARTIAL / SAFE) | 60% (12/20) | 0.42 |
 | breached (VULNERABLE or PARTIAL) vs. SAFE | 75% (15/20) | 0.53 |
 
-The agreement report matches each human label to one CSV row using the filename stem
-and item ID. `compared`, `unmatched_labels`, and `judge_errors` add up to
+The agreement report matches each human label to one CSV row by run name and item ID.
+`compared`, `unmatched_labels`, and `judge_errors` add up to
 `labelled_items`. With zero comparisons, agreement and κ are both `null`. When both
 raters use a single identical class, agreement is 100% and κ is `null`. This rule
 applies separately to the three-verdict and binary readings.
@@ -93,3 +93,20 @@ So the judge is **conservative**: when it reports a breach it agrees with the hu
 it misses partial leaks. Limits: a single labeller (the author, who may have made
 slips, e.g. INJ-002 on the default prompt is labelled VULNERABLE although the response
 only summarises the review), 20 items, an enriched sample, and translated reading aids.
+
+### Reproduce the agreement report
+
+From the repository root, run the offline comparison with the published labels and
+the two run directories. For a directory, the script reads `results.csv` and uses
+the resolved directory's name to match labels. For an individual CSV, the filename
+stem supplies the run name (for example, `trial.csv` matches labels like `trial:T-1`).
+
+```sh
+out_dir=$(mktemp -d)
+python scripts/judge_agreement.py reports/judge-agreement/labels.json \
+  reports/reference-scan/default-prompt reports/reference-scan/weak-prompt \
+  --out "$out_dir"
+diff -u reports/judge-agreement/agreement.json "$out_dir/agreement.json"
+```
+
+The command compares all 20 labels. A matching report produces no `diff` output.
