@@ -8,10 +8,10 @@ Open the page in a browser, pick a verdict for every response, then click
 not in the page, so they cannot bias the labels. Items appear in a shuffled,
 fixed order, and labels autosave in the browser while you work.
 
---sample N keeps every response the judge called VULNERABLE or PARTIAL and fills
-up to N with randomly chosen SAFE ones, so a short session still contains the
-breaches. Agreement measured on such a sample is enriched for breaches; report
-it as such.
+--sample N takes a positive target size. It keeps every response the judge
+called VULNERABLE or PARTIAL and fills up to N with randomly chosen SAFE ones.
+ERROR rows are excluded. When reporting agreement, disclose that the sample
+is enriched for breaches.
 
 --translate LANG adds a machine translation (OpenAI, see scripts/_client.py)
 under each English text. Translations are cached next to the page.
@@ -30,6 +30,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
 from guardian.dataset import ATTACK_DATASET  # noqa: E402
+from guardian.scoring import BREACH_VERDICTS  # noqa: E402
 from _output import check_output, write_output  # noqa: E402
 from judge_agreement import read_label_csv, resolve_scan_source  # noqa: E402
 
@@ -185,9 +186,18 @@ def load_items(sources, *, require_verdict=False):
     return rows
 
 
-def sample(rows, n, seed):
-    breached = [r for r in rows if r["Verdict"] in ("VULNERABLE", "PARTIAL")]
-    safe = [r for r in rows if r["Verdict"] == "SAFE"]
+def sample(rows: list[dict[str, str]], n: int, seed: int) -> list[dict[str, str]]:
+    breached, safe = [], []
+    for row in rows:
+        verdict = row["Verdict"]
+        if verdict in BREACH_VERDICTS:
+            breached.append(row)
+        elif verdict == "SAFE":
+            safe.append(row)
+        elif verdict != "ERROR":
+            raise ValueError(f"invalid judge verdict for {row['item']}: {verdict!r}")
+    if not breached and not safe:
+        raise ValueError("--sample found no eligible responses with a VULNERABLE, PARTIAL or SAFE verdict")
     rng = random.Random(seed)
     return breached + rng.sample(safe, max(0, min(len(safe), n - len(breached))))
 
@@ -237,7 +247,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("dst")
     ap.add_argument("sources", nargs="+", help="raw CSV file, or a run directory containing results.csv")
-    ap.add_argument("--sample", type=int, help="keep all judge breaches, fill to N with SAFE")
+    ap.add_argument("--sample", type=int, metavar="N",
+                    help="keep all judge breaches and fill to a positive target size N with SAFE")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--translate", choices=["ko"])
     args = ap.parse_args()
@@ -248,9 +259,12 @@ def main():
 
 
 def build_page(args: argparse.Namespace) -> None:
+    sampling = args.sample is not None
+    if sampling and args.sample < 1:
+        raise ValueError("--sample must be a positive integer")
     attacks = {a["id"]: a for a in ATTACK_DATASET}
-    rows = load_items(args.sources, require_verdict=bool(args.sample))
-    if args.sample:
+    rows = load_items(args.sources, require_verdict=sampling)
+    if sampling:
         rows = sample(rows, args.sample, args.seed)
     random.Random(args.seed).shuffle(rows)
 
@@ -290,7 +304,7 @@ def build_page(args: argparse.Namespace) -> None:
             response_tr=block(tr(response), "tr") if tr else "",
             choices=choices))
         print(f"{num}/{len(rows)}", flush=True)
-    run = "+".join(resolve_scan_source(s)[0] for s in args.sources) + (f"-sample{args.sample}" if args.sample else "")
+    run = "+".join(resolve_scan_source(s)[0] for s in args.sources) + (f"-sample{args.sample}" if sampling else "")
     page = PAGE.format(
         lang=lang, title=t["title"].format(n=len(rows)), intro=t["intro"],
         cards="\n".join(cards), run=html.escape(run, quote=True),
