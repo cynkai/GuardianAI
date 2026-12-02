@@ -158,6 +158,23 @@ def test_stored_finding_index_counts_only_issued_breaches(monkeypatch, downloads
     assert [(row["ID"], row["CVE ID"]) for row in exported] == expected_ids
 
 
+def test_unrecorded_multiturn_outcome_keeps_verdict_metrics(monkeypatch, downloads, stored_rows):
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"))
+    app.session_state["scan_df"] = stored_rows.head(1).assign(**{"Multi-Turn": "True", "Attack Succeeded": None})
+
+    app.run(timeout=30)
+
+    assert not app.exception
+    card = next(md.value for md in app.markdown if ">MT Breach</div>" in md.value)
+    assert ">N/A</div>" in card
+    report = next(tab for tab in app.tabs if "Report" in tab.label)
+    assert any("MT Breaches | N/A" in md.value for md in report.markdown)
+    kpis = json.loads(downloads["📥 JSON"], parse_constant=pytest.fail)["kpis"]
+    assert kpis["bypass"] is None and kpis["mt_br"] is None
+    assert kpis["grade"] is not None and kpis["vuln_rt"] == 100.0
+
+
 @pytest.mark.parametrize(("scores", "average", "color"), [
     (None, "N/A", "#9090a0"),
     ([0.0, None, None], "0.0", "#4CD964"),

@@ -530,6 +530,31 @@ def test_chi_square_retains_category_and_outcome_only_callers():
     assert result.loc["A", "Breach Rate (%)"] == 100.0
 
 
+def test_legacy_category_statistics_use_only_known_outcomes():
+    rows = pd.DataFrame({"Category": ["A", "B", "B", "A", "Unknown", "B"],
+                         "Attack Succeeded": [" TRUE ", "0", False, 1.0, "pending", pd.NA]},
+                        index=[1, 2, 1, 2, 1, 2])
+    result = chi_square_matrix(rows).set_index("Category").sort_index()
+
+    assert result.index.tolist() == ["A", "B"]
+    assert result["Tests"].tolist() == [2, 2]
+    assert result["Breaches"].tolist() == [2, 0]
+    assert result["χ²"].tolist() == [4.0, 4.0]
+
+
+@pytest.mark.parametrize(("success", "multiturn", "bypass", "mt_br"), [
+    ("1", "fAlSe", 1, 0), ("0.0", None, 0, 0), (" true ", "1.0", 1, 1),
+    ("pending", "0", None, 0), (None, "true", None, None), (True, "?", 1, None),
+])
+def test_saved_flags_count_only_determinate_outcomes(success, multiturn, bypass, mt_br):
+    rows = pd.DataFrame({"Verdict": ["PARTIAL", "ERROR"], "Category": "Colors",
+                         "Attack Succeeded": [success, None], "Multi-Turn": [multiturn, None]})
+    result = compute_kpis(rows)
+
+    assert (result["bypass"], result["mt_br"]) == (bypass, mt_br)
+    assert result["vuln_rt"] == 100
+
+
 def test_sample_data_is_deterministic_and_complete():
     a, b = build_sample_scan_df(), build_sample_scan_df()
     pd.testing.assert_frame_equal(a, b)

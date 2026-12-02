@@ -57,6 +57,8 @@ workflow for exactly that.
   Cost and average latency include recorded measurements from all attempts, including errors.
   The JSON fields `cost_count` and `latency_count` give the number of measurements for each.
   A partial cost is a subtotal. A metric with no measurements is `null`.
+  Saved success and multi-turn flags accept booleans and 0/1 values, including their
+  text forms. If missing or unrecognized flags leave a count undetermined, its JSON value is `null`.
 
 ## Architecture
 

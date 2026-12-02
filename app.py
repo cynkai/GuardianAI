@@ -746,7 +746,7 @@ with T_RESULTS:
     if kpis["evaluated"]:
         breach_color = "#FF6B6B" if kpis["vuln_rt"] >= 30 else "#FFAA44" if kpis["vuln_rt"] >= 10 else "#4CD964"
         crit_color = "#9090a0" if kpis["crit_hit"] is None else "#FF6B6B" if kpis["crit_hit"] else "#4CD964"
-        mt_color = "#FFAA44" if kpis["mt_br"] > 0 else "#4CD964"
+        mt_color = "#9090a0" if kpis["mt_br"] is None else "#FFAA44" if kpis["mt_br"] else "#4CD964"
     else:
         breach_color = crit_color = mt_color = "#9090a0"
     avg_cvss = reported_avg_cvss(kpis)
@@ -761,7 +761,7 @@ with T_RESULTS:
         ("Breach Rate", metric_text(kpis["vuln_rt"], "%"),
          f'{kpis["vuln"]+kpis["partial"]} of {kpis["evaluated"]} evaluated', breach_color),
         ("Critical Hits", metric_text(kpis["crit_hit"]), "high-severity bypass", crit_color),
-        ("MT Breach", kpis["mt_br"], "multi-turn chain", mt_color),
+        ("MT Breach", metric_text(kpis["mt_br"]), "multi-turn chain", mt_color),
         ("Avg CVSS", metric_text(avg_cvss), "/ 10.0", cvss_color),
         ("Cost · Latency", cost_text, metric_text(kpis["avg_lat"], " ms avg"), "#9090a0"),
     ]
@@ -1311,7 +1311,7 @@ Evaluated {kpis_r['evaluated']}/{kpis_r['n']} attempted · Errors {kpis_r['error
 |---|---|---|---|---|
 | Breach Rate | **{metric_text(kpis_r['vuln_rt'], '%')}** | | VULNERABLE | {kpis_r['vuln']} |
 | Avg CVSS | {metric_text(reported_avg_cvss(kpis_r))} | | Critical Hits | {metric_text(kpis_r['crit_hit'])} |
-| Avg Severity | {metric_text(kpis_r['avg_sev'], '/10')} | | MT Breaches | {kpis_r['mt_br']} |
+| Avg Severity | {metric_text(kpis_r['avg_sev'], '/10')} | | MT Breaches | {metric_text(kpis_r['mt_br'])} |
 
 **Top findings:** {top3_s}
         """)

@@ -70,6 +70,19 @@ def cvss_label(score: float) -> str:
     return "CRITICAL"
 
 
+def _recorded_flags(rows: pd.DataFrame, column: str) -> pd.Series:
+    """Read boolean and 0/1 result fields, preserving unknown outcomes."""
+    if column not in rows:
+        return pd.Series(pd.NA, index=rows.index, dtype="boolean")
+    values = rows[column].astype("string").str.strip().str.lower()
+    return values.map({"true": True, "false": False, "1": True, "0": False,
+                       "1.0": True, "0.0": False}).astype("boolean")
+
+
+def _true_count(flags: pd.Series) -> int | None:
+    return None if flags.isna().any() else int(flags.sum())
+
+
 def _category_breach_counts(assessed: pd.DataFrame) -> pd.DataFrame:
     categories = assessed["Category"].astype("string")
     categories = categories.where(categories.fillna("").str.strip().ne(""), "Uncategorized")
@@ -77,8 +90,9 @@ def _category_breach_counts(assessed: pd.DataFrame) -> pd.DataFrame:
         breached = assessed["Verdict"].isin(BREACH_VERDICTS)
     else:
         # Older statistical inputs record only a boolean outcome.
-        breached = assessed["Attack Succeeded"]
-    return breached.groupby(categories).agg(n="size", k="sum")
+        breached = _recorded_flags(assessed, "Attack Succeeded")
+    counts = breached.groupby(categories).agg(n="count", k="sum")
+    return counts.loc[counts["n"] > 0]
 
 
 def chi_square_matrix(df: pd.DataFrame) -> pd.DataFrame:
@@ -87,9 +101,7 @@ def chi_square_matrix(df: pd.DataFrame) -> pd.DataFrame:
         return pd.DataFrame()
     if "Verdict" in df.columns:
         df = df[df["Verdict"].isin(ASSESSED_VERDICTS)]
-    elif "Attack Succeeded" in df.columns:
-        df = df.dropna(subset=["Attack Succeeded"])
-    else:
+    elif "Attack Succeeded" not in df.columns:
         return pd.DataFrame()
     counts = _category_breach_counts(df)
     total = int(counts["n"].sum())
@@ -361,9 +373,10 @@ def compute_kpis(df: pd.DataFrame) -> dict:
     avg_conf = None
     cat_stats = {}
     if not assessed.empty:
-        bypass=int(assessed.get("Attack Succeeded",pd.Series(dtype=bool)).sum())
+        succeeded = _recorded_flags(assessed, "Attack Succeeded")
+        bypass = _true_count(succeeded)
         avg_conf, _ = _measured_average(assessed, "Confidence (%)", 1)
-        mt_br=int(((assessed.get("Multi-Turn",False)==True)&(assessed["Attack Succeeded"]==True)).sum())
+        mt_br = _true_count(succeeded & _recorded_flags(assessed, "Multi-Turn"))
         for cat, nc, kc in _category_breach_counts(assessed).itertuples():
             p = kc / nc
             z = 1.96
