@@ -139,9 +139,13 @@ diff -u reports/judge-agreement/agreement.json "$out_dir/agreement.json"
 
 The command compares all 20 labels. A matching report produces no `diff` output.
 Each JSON object in the label file must have unique keys, and each scan must have
-one `ID`, `Category`, and `Verdict` column. The command identifies duplicates
-before writing the report. A successful run replaces the previous `agreement.json`
-in the output directory. Choose an output path distinct from the input files.
+one `ID`, `Category`, and `Verdict` column. Each CSV record must have the same
+number of fields as its header. Both tools check record widths, including for
+fields they do not use. NUL characters are rejected because they can truncate
+IDs or response text during parsing. Quoted commas, quoted newlines and
+explicitly empty fields are supported. A successful run replaces the previous
+`agreement.json` in the output directory. Choose an output path distinct from
+the input files.
 
 ### Annotate a new set of responses
 
@@ -164,8 +168,20 @@ generation and preserves the previous page.
 
 Open the generated page to label the responses. Regenerating at the same location
 restores choices for items with matching text and criteria. **Export labels** saves
-the selected responses on the current page, including work in progress. When an
-older draft is available, the page offers a separate download for manual review.
+the selected responses on the current page, including work in progress. Each
+selected label includes a SHA-256 digest of its item key, catalog category,
+success criterion, prompt text and displayed response. When an older draft is
+available, the page offers a separate download for manual review.
+
+To compare a new export, give `judge_agreement.py` the original raw CSVs under
+the same run names. For every matched label, the tool re-creates the digest using
+the current case definition and response. A changed response or criterion stops
+the comparison and preserves the previous report. A judge can change its verdict
+on the same evidence. The report's `evidence_verified` count includes matched
+items whose judge verdict is `ERROR`. Those items stay outside the agreement rate.
+Disagreements use the category shown to the reviewer. Historical label files
+without digests still match by run name and item ID and use the CSV category,
+as in the published example above.
 
 Give the HTML page and its optional `.translations.json` cache paths distinct
 from each other and from every source CSV. The generator checks for links to

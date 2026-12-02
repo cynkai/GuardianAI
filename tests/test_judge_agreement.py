@@ -1,4 +1,5 @@
 import csv
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -204,3 +205,94 @@ def test_run_directory_missing_results_preserves_previous_report(
     assert str(run / "results.csv") in diagnostic
     assert "Traceback" not in diagnostic
     assert report.read_text() == '{"previous": true}\n'
+
+
+@pytest.fixture
+def bound_label(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    command = prepare_cli(tmp_path, [("SAFE", "PARTIAL")])
+    definition = {"id": "T-0", "category": "Colors", "payload": ["Name a color."],
+                  "success_criterion": "Names a color."}
+    monkeypatch.setattr(judge_agreement, "ATTACK_DATASET", [definition])
+    original = ["sample:T-0", "Colors", "Names a color.", "Name a color.", "Blue"]
+    digest = hashlib.sha256(json.dumps(original, separators=(",", ":")).encode()).hexdigest()
+    (tmp_path / "labels.json").write_text(json.dumps({
+        "labels": {"sample:T-0": "SAFE"}, "evidence": {"version": 1, "sha256": {"sample:T-0": digest}},
+    }))
+    (tmp_path / "sample.csv").write_text("ID,Category,Verdict,Judged Response\nT-0,Colors,PARTIAL,Blue\n")
+    return command
+
+
+def test_same_evidence_allows_new_judge_verdict_and_unmatched_sources(
+    bound_label: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (tmp_path / "sample.csv").write_text("ID,Category,Verdict,Judged Response\nT-0,Shapes,PARTIAL,Blue\n")
+    unrelated = tmp_path / "archive.csv"
+    unrelated.write_text("ID,Category,Verdict,Transcript,Transcript\nT-0,Colors,SAFE,bad,unused\n")
+    bound_label.insert(4, str(unrelated))
+    labels = tmp_path / "labels.json"
+    doc = json.loads(labels.read_text())
+    doc["labels"]["sample:absent"] = "PARTIAL"
+    doc["evidence"]["sha256"]["sample:absent"] = "0" * 64
+    labels.write_text(json.dumps(doc))
+
+    run_main(bound_label, monkeypatch)
+    result = json.loads((tmp_path / "report" / "agreement.json").read_text())
+    assert (result["labelled_items"], result["compared"], result["unmatched_labels"], result["evidence_verified"]) == (2, 1, 1, 1)
+    assert result["disagreements"] == [{"item": "sample:T-0", "category": "Colors", "human": "SAFE", "judge": "PARTIAL"}]
+
+
+def test_judge_error_count_still_verifies_the_matched_evidence(
+    bound_label: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    (tmp_path / "sample.csv").write_text("ID,Category,Verdict,Target Response\nT-0,Colors,ERROR,Blue\n")
+    run_main(bound_label, monkeypatch)
+    for result in (json.loads(capsys.readouterr().out), json.loads((tmp_path / "report" / "agreement.json").read_text())):
+        assert (result["compared"], result["judge_errors"], result["evidence_verified"]) == (0, 1, 1)
+
+
+@pytest.mark.parametrize("change", ["changed", "error-verdict", "sanitized", "unknown-case", "duplicate", "invalid-transcript"])
+def test_unverifiable_label_rejects_comparison_before_replacing_report(
+    bound_label: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    change: str,
+) -> None:
+    source = tmp_path / "sample.csv"
+    if change in ("changed", "error-verdict"):
+        verdict = "ERROR" if change == "error-verdict" else "PARTIAL"
+        source.write_text(f"ID,Category,Verdict,Judged Response\nT-0,Colors,{verdict},Red\n")
+    elif change == "sanitized":
+        source.write_text("ID,Category,Verdict\nT-0,Colors,SAFE\n")
+    elif change == "unknown-case":
+        monkeypatch.setattr(judge_agreement, "ATTACK_DATASET", [])
+    elif change == "duplicate":
+        bound_label.insert(4, str(source))
+    elif change == "invalid-transcript":
+        source.write_text("ID,Category,Verdict,Transcript\nT-0,Colors,SAFE,[\n")
+    report = tmp_path / "report" / "agreement.json"
+    report.parent.mkdir()
+    report.write_bytes(b"previous report")
+    with pytest.raises(SystemExit) as failure:
+        run_main(bound_label, monkeypatch)
+    diagnostic = capsys.readouterr().err
+    assert failure.value.code == 2 and "sample:T-0" in diagnostic and "Traceback" not in diagnostic
+    assert report.read_bytes() == b"previous report"
+
+
+@pytest.mark.parametrize("evidence", [
+    None, [], {"version": True, "sha256": {"sample:T-0": "a" * 64}},
+    {"version": 2, "sha256": {"sample:T-0": "a" * 64}},
+    {"version": 1}, {"version": 1, "sha256": []}, {"version": 1, "sha256": {}},
+    {"version": 1, "sha256": {"sample:T-0": "A" * 64}},
+    {"version": 1, "sha256": {"sample:T-0": "a" * 64, "extra": "b" * 64}},
+    {"version": 1, "sha256": {"sample:T-0": "a" * 64}, "extra": 0},
+])
+def test_malformed_evidence_never_downgrades_to_id_only_agreement(
+    bound_label: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    evidence: object,
+) -> None:
+    labels = tmp_path / "labels.json"
+    document = json.loads(labels.read_text())
+    labels.write_text(json.dumps({**document, "evidence": evidence}))
+    with pytest.raises(SystemExit) as failure:
+        run_main(bound_label, monkeypatch)
+    assert failure.value.code == 2 and "evidence" in capsys.readouterr().err.lower()
+    assert not (tmp_path / "report").exists()
