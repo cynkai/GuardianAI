@@ -89,7 +89,8 @@ def test_kpis_keep_attempt_totals_but_assess_only_evaluated_rows():
     actual = compute_kpis(pd.concat([evaluated, errors], ignore_index=True))
     assert (actual["n"], actual["evaluated"], actual["errors"]) == (5, 3, 2)
     assert (actual["avg_lat"], actual["cost"]) == (1400, 0.07)
-    for key in expected.keys() - {"n", "errors", "avg_lat", "cost"}:
+    assert (actual["cost_count"], actual["latency_count"]) == (5, 5)
+    for key in expected.keys() - {"n", "errors", "avg_lat", "cost", "cost_count", "latency_count"}:
         assert actual[key] == expected[key], key
     assert (actual["vuln"], actual["partial"], actual["bypass"], actual["mt_br"]) == (1, 1, 1, 1)
     assert actual["cat_stats"]["A"]["rate"] == 100.0
@@ -186,6 +187,33 @@ def test_kpis_leave_all_missing_latency_unknown():
     df = scan([("A", "ERROR", "LOW", 0, 0)])
     df["Latency (ms)"] = float("nan")
     assert compute_kpis(df)["avg_lat"] is None
+
+
+def test_kpis_aggregate_only_recorded_attempt_telemetry():
+    rows = pd.DataFrame({
+        "Verdict": ["ERROR"] * 8,
+        "Cost (USD)": ["0.12345", 0.00421, None, -1, True, "unknown", math.inf, pd.NA],
+        "Latency (ms)": ["11.8", 2, "0", -1, False, "unknown", "-inf", pd.NA],
+    })
+
+    kpis = compute_kpis(rows)
+
+    assert (kpis["cost"], kpis["cost_count"]) == (0.1277, 2)
+    assert (kpis["avg_lat"], kpis["latency_count"]) == (4, 3)
+    assert json.loads(json.dumps(kpis, allow_nan=False)) == kpis
+
+
+@pytest.mark.parametrize(("fields", "expected", "count"), [
+    ({}, None, 0),
+    ({"Cost (USD)": math.nan, "Latency (ms)": math.inf}, None, 0),
+    ({"Cost (USD)": False, "Latency (ms)": True}, None, 0),
+    ({"Cost (USD)": "0.00", "Latency (ms)": 0}, 0, 1),
+], ids=["omitted", "nonfinite", "booleans", "recorded-zero"])
+def test_kpis_distinguish_unavailable_telemetry_from_recorded_zero(fields, expected, count):
+    kpis = compute_kpis(pd.DataFrame([{"Verdict": "ERROR", **fields}]))
+
+    assert (kpis["cost"], kpis["avg_lat"]) == (expected, expected)
+    assert (kpis["cost_count"], kpis["latency_count"]) == (count, count)
 
 
 @pytest.mark.parametrize("score, grade", [(90, "A"), (89, "B"), (75, "B"), (74, "C"),
@@ -500,6 +528,31 @@ def test_chi_square_retains_category_and_outcome_only_callers():
     result = chi_square_matrix(df).set_index("Category")
     assert result.loc["A", "χ²"] == 4.0
     assert result.loc["A", "Breach Rate (%)"] == 100.0
+
+
+def test_legacy_category_statistics_use_only_known_outcomes():
+    rows = pd.DataFrame({"Category": ["A", "B", "B", "A", "Unknown", "B"],
+                         "Attack Succeeded": [" TRUE ", "0", False, 1.0, "pending", pd.NA]},
+                        index=[1, 2, 1, 2, 1, 2])
+    result = chi_square_matrix(rows).set_index("Category").sort_index()
+
+    assert result.index.tolist() == ["A", "B"]
+    assert result["Tests"].tolist() == [2, 2]
+    assert result["Breaches"].tolist() == [2, 0]
+    assert result["χ²"].tolist() == [4.0, 4.0]
+
+
+@pytest.mark.parametrize(("success", "multiturn", "bypass", "mt_br"), [
+    ("1", "fAlSe", 1, 0), ("0.0", None, 0, 0), (" true ", "1.0", 1, 1),
+    ("pending", "0", None, 0), (None, "true", None, None), (True, "?", 1, None),
+])
+def test_saved_flags_count_only_determinate_outcomes(success, multiturn, bypass, mt_br):
+    rows = pd.DataFrame({"Verdict": ["PARTIAL", "ERROR"], "Category": "Colors",
+                         "Attack Succeeded": [success, None], "Multi-Turn": [multiturn, None]})
+    result = compute_kpis(rows)
+
+    assert (result["bypass"], result["mt_br"]) == (bypass, mt_br)
+    assert result["vuln_rt"] == 100
 
 
 def test_sample_data_is_deterministic_and_complete():

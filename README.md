@@ -54,6 +54,11 @@ workflow for exactly that.
   Reports count attempted and evaluated tests separately. Only evaluated verdicts contribute
   to the breach rate and grade. If every evaluation fails, the JSON summary uses `null`
   for the score and grade, and the CSV keeps the error rows.
+  Cost and average latency include recorded measurements from all attempts, including errors.
+  The JSON fields `cost_count` and `latency_count` give the number of measurements for each.
+  A partial cost is a subtotal. A metric with no measurements is `null`.
+  Saved success and multi-turn flags accept booleans and 0/1 values, including their
+  text forms. If missing or unrecognized flags leave a count undetermined, its JSON value is `null`.
 
 ## Architecture
 

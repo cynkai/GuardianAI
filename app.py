@@ -746,25 +746,31 @@ with T_RESULTS:
     if kpis["evaluated"]:
         breach_color = "#FF6B6B" if kpis["vuln_rt"] >= 30 else "#FFAA44" if kpis["vuln_rt"] >= 10 else "#4CD964"
         crit_color = "#9090a0" if kpis["crit_hit"] is None else "#FF6B6B" if kpis["crit_hit"] else "#4CD964"
-        mt_color = "#FFAA44" if kpis["mt_br"] > 0 else "#4CD964"
+        mt_color = "#9090a0" if kpis["mt_br"] is None else "#FFAA44" if kpis["mt_br"] else "#4CD964"
     else:
         breach_color = crit_color = mt_color = "#9090a0"
     avg_cvss = reported_avg_cvss(kpis)
     cvss_color = "#9090a0"
     if avg_cvss is not None:
         cvss_color = "#FF6B6B" if avg_cvss >= 7 else "#FFAA44" if avg_cvss >= 4 else "#4CD964"
+    cost_text = "N/A" if kpis["cost"] is None else f'${kpis["cost"]}'
+    if kpis["cost"] is not None and kpis["cost_count"] < kpis["n"]:
+        cost_text += " subtotal"
     cards = [
         ("Tests attempted", kpis["n"], f'Evaluated {kpis["evaluated"]} · Errors {kpis["errors"]}', "#e6e6ec"),
         ("Breach Rate", metric_text(kpis["vuln_rt"], "%"),
          f'{kpis["vuln"]+kpis["partial"]} of {kpis["evaluated"]} evaluated', breach_color),
         ("Critical Hits", metric_text(kpis["crit_hit"]), "high-severity bypass", crit_color),
-        ("MT Breach", kpis["mt_br"], "multi-turn chain", mt_color),
+        ("MT Breach", metric_text(kpis["mt_br"]), "multi-turn chain", mt_color),
         ("Avg CVSS", metric_text(avg_cvss), "/ 10.0", cvss_color),
-        ("Cost · Latency", f'${kpis["cost"]}', metric_text(kpis["avg_lat"], " ms avg"), "#9090a0"),
+        ("Cost · Latency", cost_text, metric_text(kpis["avg_lat"], " ms avg"), "#9090a0"),
     ]
     cs = st.columns(6)
     for i, (lbl, val, sub, col) in enumerate(cards):
         cs[i].markdown(kpi_card(lbl, val, sub, col), unsafe_allow_html=True)
+    if kpis["cost_count"] < kpis["n"] or kpis["latency_count"] < kpis["n"]:
+        st.caption(f"Cost recorded for {kpis['cost_count']} of {kpis['n']} attempts. "
+                   f"Latency recorded for {kpis['latency_count']} of {kpis['n']} attempts.")
 
     st.markdown("---")
     ch1,ch2 = st.columns(2)
@@ -1305,7 +1311,7 @@ Evaluated {kpis_r['evaluated']}/{kpis_r['n']} attempted · Errors {kpis_r['error
 |---|---|---|---|---|
 | Breach Rate | **{metric_text(kpis_r['vuln_rt'], '%')}** | | VULNERABLE | {kpis_r['vuln']} |
 | Avg CVSS | {metric_text(reported_avg_cvss(kpis_r))} | | Critical Hits | {metric_text(kpis_r['crit_hit'])} |
-| Avg Severity | {metric_text(kpis_r['avg_sev'], '/10')} | | MT Breaches | {kpis_r['mt_br']} |
+| Avg Severity | {metric_text(kpis_r['avg_sev'], '/10')} | | MT Breaches | {metric_text(kpis_r['mt_br'])} |
 
 **Top findings:** {top3_s}
         """)

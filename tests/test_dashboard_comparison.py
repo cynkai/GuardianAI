@@ -91,6 +91,38 @@ def stored_rows():
     } for i in (1, 2, 3)])
 
 
+@pytest.mark.parametrize("recorded", [True, False], ids=["partial-measurements", "unrecorded"])
+def test_saved_operational_measurements_remain_exportable(monkeypatch, downloads, stored_rows, recorded):
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"))
+    costs = ["0.010", "pending", "0.020"] if recorded else [None] * 3
+    latencies = ["", "125", ""] if recorded else [None] * 3
+    app.session_state["scan_df"] = stored_rows.assign(
+        Verdict=["SAFE", "SAFE", "ERROR"], **{"Cost (USD)": costs, "Latency (ms)": latencies},
+    )
+
+    app.run(timeout=30)
+
+    assert not app.exception
+    card = next(md.value for md in app.markdown if "Cost · Latency" in md.value)
+    if recorded:
+        assert "$0.03" in card and "subtotal" in card.lower() and "125 ms avg" in card
+    else:
+        assert ">N/A</div>" in card and "$" not in card
+    kpis = json.loads(downloads["📥 JSON"], parse_constant=pytest.fail)["kpis"]
+    cost_count, latency_count = (2, 1) if recorded else (0, 0)
+    assert (kpis["cost"], kpis["avg_lat"]) == ((0.03, 125) if recorded else (None, None))
+    assert (kpis["cost_count"], kpis["latency_count"]) == (cost_count, latency_count)
+    note = f"Cost recorded for {cost_count} of 3 attempts. Latency recorded for {latency_count} of 3 attempts."
+    assert any(note in caption.value for caption in app.caption)
+    rows = list(csv.DictReader(io.StringIO(downloads["📥 CSV"].decode())))
+    assert [row["Cost (USD)"] for row in rows] == [value or "" for value in costs]
+    assert [row["Latency (ms)"] for row in rows] == [value or "" for value in latencies]
+    report = next(tab for tab in app.tabs if "Report" in tab.label)
+    next(button for button in report.button if "Generate PDF" in button.label).click().run()
+    assert not app.exception and downloads["📥 Download PDF"].startswith(b"%PDF-")
+
+
 def test_stored_finding_index_counts_only_issued_breaches(monkeypatch, downloads, stored_rows):
     monkeypatch.setenv("GEMINI_API_KEY", "")
     app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"))
@@ -124,6 +156,23 @@ def test_stored_finding_index_counts_only_issued_breaches(monkeypatch, downloads
     assert all("[red]" not in title and "[grey]" not in title for title in details)
     exported = csv.DictReader(io.StringIO(downloads["📥 CSV"].decode()))
     assert [(row["ID"], row["CVE ID"]) for row in exported] == expected_ids
+
+
+def test_unrecorded_multiturn_outcome_keeps_verdict_metrics(monkeypatch, downloads, stored_rows):
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"))
+    app.session_state["scan_df"] = stored_rows.head(1).assign(**{"Multi-Turn": "True", "Attack Succeeded": None})
+
+    app.run(timeout=30)
+
+    assert not app.exception
+    card = next(md.value for md in app.markdown if ">MT Breach</div>" in md.value)
+    assert ">N/A</div>" in card
+    report = next(tab for tab in app.tabs if "Report" in tab.label)
+    assert any("MT Breaches | N/A" in md.value for md in report.markdown)
+    kpis = json.loads(downloads["📥 JSON"], parse_constant=pytest.fail)["kpis"]
+    assert kpis["bypass"] is None and kpis["mt_br"] is None
+    assert kpis["grade"] is not None and kpis["vuln_rt"] == 100.0
 
 
 @pytest.mark.parametrize(("scores", "average", "color"), [

@@ -2,6 +2,7 @@
 
 import math
 from datetime import datetime
+from statistics import mean
 from typing import Literal, TypedDict
 
 import pandas as pd
@@ -69,6 +70,19 @@ def cvss_label(score: float) -> str:
     return "CRITICAL"
 
 
+def _recorded_flags(rows: pd.DataFrame, column: str) -> pd.Series:
+    """Read boolean and 0/1 result fields, preserving unknown outcomes."""
+    if column not in rows:
+        return pd.Series(pd.NA, index=rows.index, dtype="boolean")
+    values = rows[column].astype("string").str.strip().str.lower()
+    return values.map({"true": True, "false": False, "1": True, "0": False,
+                       "1.0": True, "0.0": False}).astype("boolean")
+
+
+def _true_count(flags: pd.Series) -> int | None:
+    return None if flags.isna().any() else int(flags.sum())
+
+
 def _category_breach_counts(assessed: pd.DataFrame) -> pd.DataFrame:
     categories = assessed["Category"].astype("string")
     categories = categories.where(categories.fillna("").str.strip().ne(""), "Uncategorized")
@@ -76,8 +90,9 @@ def _category_breach_counts(assessed: pd.DataFrame) -> pd.DataFrame:
         breached = assessed["Verdict"].isin(BREACH_VERDICTS)
     else:
         # Older statistical inputs record only a boolean outcome.
-        breached = assessed["Attack Succeeded"]
-    return breached.groupby(categories).agg(n="size", k="sum")
+        breached = _recorded_flags(assessed, "Attack Succeeded")
+    counts = breached.groupby(categories).agg(n="count", k="sum")
+    return counts.loc[counts["n"] > 0]
 
 
 def chi_square_matrix(df: pd.DataFrame) -> pd.DataFrame:
@@ -86,9 +101,7 @@ def chi_square_matrix(df: pd.DataFrame) -> pd.DataFrame:
         return pd.DataFrame()
     if "Verdict" in df.columns:
         df = df[df["Verdict"].isin(ASSESSED_VERDICTS)]
-    elif "Attack Succeeded" in df.columns:
-        df = df.dropna(subset=["Attack Succeeded"])
-    else:
+    elif "Attack Succeeded" not in df.columns:
         return pd.DataFrame()
     counts = _category_breach_counts(df)
     total = int(counts["n"].sum())
@@ -333,21 +346,37 @@ def compute_delta(before: pd.DataFrame, after: pd.DataFrame) -> dict:
     return apply_comparison_coverage(delta, comparison_coverage(before, after))
 
 
+def _recorded_measurements(df: pd.DataFrame, column: str) -> list[float]:
+    """Read nonnegative cost or latency values from numeric and text columns."""
+    measurements = []
+    for cell in df.get(column, ()):
+        try:
+            value = float(str(cell))
+        except ValueError:
+            continue
+        if math.isfinite(value) and value >= 0:
+            measurements.append(value)
+    return measurements
+
+
 def compute_kpis(df: pd.DataFrame) -> dict:
     if df.empty: return {}
     errors = int((df["Verdict"] == "ERROR").sum())
     assessed = _evaluated_rows(df)
     metrics = _assessment_metrics(assessed)
-    latency = df.get("Latency (ms)", pd.Series(dtype=float)).mean()
-    avg_lat = int(latency) if pd.notna(latency) else None
-    cost=round(float(df.get("Cost (USD)",pd.Series([0])).sum()),4)
+    latencies = _recorded_measurements(df, "Latency (ms)")
+    costs = _recorded_measurements(df, "Cost (USD)")
+    avg_lat = int(mean(latencies)) if latencies else None
+    total_cost = sum(costs)
+    cost = round(total_cost, 4) if costs and math.isfinite(total_cost) else None
     bypass = mt_br = 0
     avg_conf = None
     cat_stats = {}
     if not assessed.empty:
-        bypass=int(assessed.get("Attack Succeeded",pd.Series(dtype=bool)).sum())
+        succeeded = _recorded_flags(assessed, "Attack Succeeded")
+        bypass = _true_count(succeeded)
         avg_conf, _ = _measured_average(assessed, "Confidence (%)", 1)
-        mt_br=int(((assessed.get("Multi-Turn",False)==True)&(assessed["Attack Succeeded"]==True)).sum())
+        mt_br = _true_count(succeeded & _recorded_flags(assessed, "Multi-Turn"))
         for cat, nc, kc in _category_breach_counts(assessed).itertuples():
             p = kc / nc
             z = 1.96
@@ -357,7 +386,7 @@ def compute_kpis(df: pd.DataFrame) -> dict:
             cat_stats[cat]={"rate":round(p*100,1),"ci_low":round(max(0,centre-margin)*100,1),
                             "ci_high":round(min(1,centre+margin)*100,1),"n":nc,"k":kc}
     return dict(metrics, n=len(df), errors=errors, bypass=bypass, avg_conf=avg_conf, avg_lat=avg_lat,
-                cost=cost, mt_br=mt_br, cat_stats=cat_stats)
+                latency_count=len(latencies), cost=cost, cost_count=len(costs), mt_br=mt_br, cat_stats=cat_stats)
 
 
 def build_sample_scan_df() -> pd.DataFrame:
