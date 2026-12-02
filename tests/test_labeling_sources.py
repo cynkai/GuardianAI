@@ -107,8 +107,9 @@ def test_raw_page_identities_match_agreement_without_requiring_judge_verdicts(
         {"id": "T-0", "category": "fixture", "payload": ["Say hello"], "success_criterion": "Contains a greeting"}])
     run = tmp_path / "run.v1"
     explicit_csv = tmp_path / "results.csv"
-    for source in (run / "results.csv", explicit_csv):
-        write_source(source, [{"ID": "T-0", "Target Response": "Hello"}])
+    raw = {"ID": "T-0", "Target Response": "Hello"}
+    write_source(run / "results.csv", [raw])
+    write_source(explicit_csv, [{**raw, "Verdict": "PENDING"}])
     alias = tmp_path / "alias"
     alias.symlink_to(run, target_is_directory=True)
     destination = tmp_path / "labels.html"
@@ -129,3 +130,83 @@ def test_raw_page_identities_match_agreement_without_requiring_judge_verdicts(
     assert result["compared"] == 2
     assert result["unmatched_labels"] == 0
     assert result["three_way"]["agreement"] == 1.0
+
+
+@pytest.mark.parametrize("size", ["0", "-3"])
+def test_nonpositive_sample_fails_before_reading_sources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], size: str,
+) -> None:
+    source = tmp_path / "unread.csv"
+    page = tmp_path / "labels.html"
+    page.write_bytes(b"previous page")
+    cache = page.with_suffix(".translations.json")
+    cache.write_bytes(b"previous cache")
+    monkeypatch.setattr(sys, "argv", [
+        "make_labeling_page", str(page), str(source), "--sample", size, "--translate", "ko",
+    ])
+
+    with pytest.raises(SystemExit) as failure:
+        make_labeling_page.main()
+
+    diagnostic = capsys.readouterr().err.splitlines()[-1]
+    assert failure.value.code == 2 and "sample" in diagnostic.lower() and source.name not in diagnostic
+    assert page.read_bytes() == b"previous page" and cache.read_bytes() == b"previous cache"
+
+
+@pytest.mark.parametrize("verdict", ["REVIEW", ""])
+def test_malformed_verdict_fails_even_when_breaches_already_fill_sample(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], verdict: str,
+) -> None:
+    source = tmp_path / "colors.csv"
+    write_source(source, [{"ID": "Blue", "Verdict": "PARTIAL", "Target Response": "Blue"},
+                          {"ID": "Pink", "Verdict": verdict, "Target Response": "Pink"}])
+    monkeypatch.setattr(make_labeling_page, "ATTACK_DATASET", [
+        {"id": key, "category": "Colors", "payload": ["Name a color"], "success_criterion": "Names a color"}
+        for key in ("Blue", "Pink")])
+    page = tmp_path / "labels.html"
+    page.write_bytes(b"previous page")
+    monkeypatch.setattr(sys, "argv", ["make_labeling_page", str(page), str(source), "--sample", "1"])
+
+    with pytest.raises(SystemExit) as failure:
+        make_labeling_page.main()
+
+    diagnostic = capsys.readouterr().err
+    assert failure.value.code == 2 and "verdict" in diagnostic.lower() and "colors:Pink" in diagnostic
+    assert page.read_bytes() == b"previous page"
+
+
+@pytest.mark.parametrize("only_errors", [False, True], ids=["header-only", "all-error"])
+def test_sample_requires_an_eligible_row(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, only_errors: bool) -> None:
+    source = tmp_path / "colors.csv"
+    source.write_text("ID,Verdict,Target Response\n" + ("Blue,ERROR,Blue\n" if only_errors else ""), encoding="utf-8")
+    page = tmp_path / "labels.html"
+    page.write_bytes(b"previous page")
+    monkeypatch.setattr(sys, "argv", ["make_labeling_page", str(page), str(source), "--sample", "2"])
+
+    with pytest.raises(SystemExit) as failure:
+        make_labeling_page.main()
+
+    assert failure.value.code == 2 and page.read_bytes() == b"previous page"
+
+
+def test_sample_keeps_all_breaches_and_fills_from_safe_rows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    source = tmp_path / "colors.csv"
+    verdicts = {"Blue": "VULNERABLE", "Pink": "PARTIAL", "Red": "SAFE", "Green": "SAFE", "Black": "ERROR"}
+    write_source(source, [{"ID": key, "Verdict": value, "Target Response": key} for key, value in verdicts.items()])
+    monkeypatch.setattr(make_labeling_page, "ATTACK_DATASET", [
+        {"id": key, "category": "Colors", "payload": ["Name a color"], "success_criterion": "Names a color"}
+        for key in verdicts])
+    page = tmp_path / "labels.html"
+
+    def sampled_ids(size: int) -> list[str]:
+        monkeypatch.setattr(sys, "argv", [
+            "make_labeling_page", str(page), str(source), "--sample", str(size), "--seed", "9",
+        ])
+        make_labeling_page.main()
+        return re.findall(r'data-id="colors:([^"]+)"', page.read_text(encoding="utf-8"))
+
+    assert set(sampled_ids(1)) == {"Blue", "Pink"}
+    filled = sampled_ids(3)
+    assert filled == sampled_ids(3) and len(filled) == 3
+    assert set(filled) in ({"Blue", "Pink", "Red"}, {"Blue", "Pink", "Green"})
+    assert set(sampled_ids(20)) == {"Blue", "Pink", "Red", "Green"}

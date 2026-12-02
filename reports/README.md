@@ -154,6 +154,14 @@ its run. For the agreement command, keep the same run names and include the
 python scripts/make_labeling_page.py labels.html path/to/run-a path/to/run-b
 ```
 
+Omit `--sample` to label all raw responses, even when judge verdicts are
+unavailable. Use `--sample N` with a positive target size to keep all
+`VULNERABLE` and `PARTIAL` rows and fill any remaining places with randomly
+selected `SAFE` rows. This can yield more than N responses if the mandatory
+rows exceed N, or fewer if the eligible pool is smaller. Sampling skips
+`ERROR` rows. A blank or unrecognized verdict, or an empty eligible pool, stops
+generation and preserves the previous page.
+
 Open the generated page to label the responses. Regenerating at the same location
 restores choices for items with matching text and criteria. **Export labels** saves
 the selected responses on the current page, including work in progress. When an
