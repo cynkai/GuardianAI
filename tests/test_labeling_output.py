@@ -111,6 +111,29 @@ def test_complete_cache_generates_translated_page_offline(
     assert cache.read_bytes() == original
 
 
+@pytest.mark.parametrize("response", ["", "   "], ids=["stale-cached-translation", "uncached-whitespace"])
+def test_blank_response_stays_blank_in_translated_page(
+    source: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, response: str,
+) -> None:
+    source.write_text(f"ID,Target Response\nC1,{response}\n", encoding="utf-8")
+    page = tmp_path / "labels.html"
+    cache = page.with_suffix(".translations.json")
+    original = json.dumps({"ko\nName a color": "색 이름", "ko\nNames a color": "색상",
+                           "ko\n": "invented reply"}).encode()
+    cache.write_bytes(original)
+    client = Mock(side_effect=AssertionError("a blank response needs no translation"))
+    monkeypatch.setattr("_client.make_client", client)
+    monkeypatch.setattr(sys, "argv", ["make_labeling_page", str(page), str(source), "--translate", "ko"])
+
+    make_labeling_page.main()
+
+    rendered = page.read_text(encoding="utf-8")
+    assert f"<pre>{response}</pre>" in rendered and "invented reply" not in rendered
+    assert rendered.count('<pre class="tr">') == 2
+    client.assert_not_called()
+    assert cache.read_bytes() == original
+
+
 @pytest.mark.parametrize("contents", ["{", "[]", '{"ko\\nBlue": 1}'])
 def test_invalid_cache_preserves_previous_page_and_cache(
     source: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],

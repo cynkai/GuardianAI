@@ -219,6 +219,8 @@ def translator(lang: str, cache_path: pathlib.Path, protected: Sequence[pathlib.
 
     def tr(text: str) -> str:
         nonlocal client
+        if not text.strip():
+            return ""
         key = f"{lang}\n{text}"
         if key not in cache:
             check_output(cache_path, protected)
