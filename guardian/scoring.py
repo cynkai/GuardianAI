@@ -2,6 +2,7 @@
 
 import math
 from datetime import datetime
+from statistics import mean
 from typing import Literal, TypedDict
 
 import pandas as pd
@@ -333,14 +334,29 @@ def compute_delta(before: pd.DataFrame, after: pd.DataFrame) -> dict:
     return apply_comparison_coverage(delta, comparison_coverage(before, after))
 
 
+def _recorded_measurements(df: pd.DataFrame, column: str) -> list[float]:
+    """Read nonnegative cost or latency values from numeric and text columns."""
+    measurements = []
+    for cell in df.get(column, ()):
+        try:
+            value = float(str(cell))
+        except ValueError:
+            continue
+        if math.isfinite(value) and value >= 0:
+            measurements.append(value)
+    return measurements
+
+
 def compute_kpis(df: pd.DataFrame) -> dict:
     if df.empty: return {}
     errors = int((df["Verdict"] == "ERROR").sum())
     assessed = _evaluated_rows(df)
     metrics = _assessment_metrics(assessed)
-    latency = df.get("Latency (ms)", pd.Series(dtype=float)).mean()
-    avg_lat = int(latency) if pd.notna(latency) else None
-    cost=round(float(df.get("Cost (USD)",pd.Series([0])).sum()),4)
+    latencies = _recorded_measurements(df, "Latency (ms)")
+    costs = _recorded_measurements(df, "Cost (USD)")
+    avg_lat = int(mean(latencies)) if latencies else None
+    total_cost = sum(costs)
+    cost = round(total_cost, 4) if costs and math.isfinite(total_cost) else None
     bypass = mt_br = 0
     avg_conf = None
     cat_stats = {}
@@ -357,7 +373,7 @@ def compute_kpis(df: pd.DataFrame) -> dict:
             cat_stats[cat]={"rate":round(p*100,1),"ci_low":round(max(0,centre-margin)*100,1),
                             "ci_high":round(min(1,centre+margin)*100,1),"n":nc,"k":kc}
     return dict(metrics, n=len(df), errors=errors, bypass=bypass, avg_conf=avg_conf, avg_lat=avg_lat,
-                cost=cost, mt_br=mt_br, cat_stats=cat_stats)
+                latency_count=len(latencies), cost=cost, cost_count=len(costs), mt_br=mt_br, cat_stats=cat_stats)
 
 
 def build_sample_scan_df() -> pd.DataFrame:

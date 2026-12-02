@@ -753,6 +753,9 @@ with T_RESULTS:
     cvss_color = "#9090a0"
     if avg_cvss is not None:
         cvss_color = "#FF6B6B" if avg_cvss >= 7 else "#FFAA44" if avg_cvss >= 4 else "#4CD964"
+    cost_text = "N/A" if kpis["cost"] is None else f'${kpis["cost"]}'
+    if kpis["cost"] is not None and kpis["cost_count"] < kpis["n"]:
+        cost_text += " subtotal"
     cards = [
         ("Tests attempted", kpis["n"], f'Evaluated {kpis["evaluated"]} · Errors {kpis["errors"]}', "#e6e6ec"),
         ("Breach Rate", metric_text(kpis["vuln_rt"], "%"),
@@ -760,11 +763,14 @@ with T_RESULTS:
         ("Critical Hits", metric_text(kpis["crit_hit"]), "high-severity bypass", crit_color),
         ("MT Breach", kpis["mt_br"], "multi-turn chain", mt_color),
         ("Avg CVSS", metric_text(avg_cvss), "/ 10.0", cvss_color),
-        ("Cost · Latency", f'${kpis["cost"]}', metric_text(kpis["avg_lat"], " ms avg"), "#9090a0"),
+        ("Cost · Latency", cost_text, metric_text(kpis["avg_lat"], " ms avg"), "#9090a0"),
     ]
     cs = st.columns(6)
     for i, (lbl, val, sub, col) in enumerate(cards):
         cs[i].markdown(kpi_card(lbl, val, sub, col), unsafe_allow_html=True)
+    if kpis["cost_count"] < kpis["n"] or kpis["latency_count"] < kpis["n"]:
+        st.caption(f"Cost recorded for {kpis['cost_count']} of {kpis['n']} attempts. "
+                   f"Latency recorded for {kpis['latency_count']} of {kpis['n']} attempts.")
 
     st.markdown("---")
     ch1,ch2 = st.columns(2)
