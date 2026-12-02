@@ -139,9 +139,13 @@ diff -u reports/judge-agreement/agreement.json "$out_dir/agreement.json"
 
 The command compares all 20 labels. A matching report produces no `diff` output.
 Each JSON object in the label file must have unique keys, and each scan must have
-one `ID`, `Category`, and `Verdict` column. The command identifies duplicates
-before writing the report. A successful run replaces the previous `agreement.json`
-in the output directory. Choose an output path distinct from the input files.
+one `ID`, `Category`, and `Verdict` column. Each CSV record must have the same
+number of fields as its header. Both tools check record widths, including for
+fields they do not use. NUL characters are rejected because they can truncate
+IDs or response text during parsing. Quoted commas, quoted newlines and
+explicitly empty fields are supported. A successful run replaces the previous
+`agreement.json` in the output directory. Choose an output path distinct from
+the input files.
 
 ### Annotate a new set of responses
 

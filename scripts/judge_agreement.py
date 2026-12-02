@@ -12,13 +12,13 @@ statistics are reported as JSON null.
 
 import argparse
 import json
-import os
 import pathlib
 import sys
 
 import pandas as pd
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from _label_csv import read_label_csv, resolve_scan_source  # noqa: E402
 from _output import write_output  # noqa: E402
 
 VERDICTS = ["VULNERABLE", "PARTIAL", "SAFE"]
@@ -31,30 +31,6 @@ def _unique_json_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
             raise ValueError(f"duplicate JSON key {key!r}")
         fields[key] = value
     return fields
-
-
-def resolve_scan_source(source: str | pathlib.Path) -> tuple[str, pathlib.Path]:
-    """Use a run directory's resolved name or an explicit CSV's filename stem."""
-    path = pathlib.Path(source)
-    if path.is_dir():
-        return path.resolve().name, path / "results.csv"
-    return path.stem, path
-
-
-def read_label_csv(source: pathlib.Path, used_columns: set[str], *, project: bool = False) -> pd.DataFrame:
-    """Read the CSV after checking the original names of the columns this caller uses."""
-    before = source.stat()
-    header = pd.read_csv(source, header=None, nrows=1, dtype=str, keep_default_na=False).iloc[0].tolist()
-    duplicates = sorted(column for column in used_columns if header.count(column) > 1)
-    if duplicates:
-        raise ValueError(f"duplicate CSV columns: {', '.join(duplicates)}")
-    frame = pd.read_csv(source, usecols=sorted(used_columns) if project else None,
-                        dtype=str, keep_default_na=False)
-    after = source.stat()
-    if (not os.path.samestat(before, after) or before.st_mtime_ns != after.st_mtime_ns
-            or before.st_size != after.st_size):
-        raise ValueError("CSV changed while it was being read")
-    return frame
 
 
 def agreement(human: list[str], judge: list[str], classes: list[str]):

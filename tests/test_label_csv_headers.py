@@ -106,19 +106,106 @@ def test_label_reader_preserves_csv_formats_and_unused_duplicate_columns(tmp_pat
     assert make_labeling_page.response_text(items[0]) == "Hello,\nfriend"
 
 
-def test_csv_replaced_after_header_check_is_rejected(tmp_path, monkeypatch):
+@pytest.mark.parametrize("tool", ["agreement", "page"])
+@pytest.mark.parametrize(("valid_first", "bad", "width"), [
+    (False, "red,blue,shade,SAFE,Blue", 5),
+    (True, "red,shade,SAFE,Red,extra", 5),
+    (True, "red,shade,SAFE", 3),
+    (False, '""', 1),
+], ids=["first-wide", "later-wide", "short", "quoted-empty-record"])
+def test_ragged_csv_preserves_previous_output(tmp_path, monkeypatch, capsys, tool, valid_first, bad, width):
+    source = tmp_path / "colors.csv"
+    header = "ID,Category,Verdict,Target Response\n"
+    source.write_text(header + ('green,shade,SAFE,"two\nlines"\n' if valid_first else '') + bad + "\n")
+    diagnostic = reject_csv(source, tool, monkeypatch, capsys)
+    assert f"record {3 if valid_first else 2}" in diagnostic
+    assert f"expected 4 fields, found {width}" in diagnostic
+
+
+@pytest.mark.parametrize("tool", ["agreement", "page"])
+@pytest.mark.parametrize(("field", "record"), [("header", 1), ("ID", 2), ("response", 2)])
+def test_nul_cannot_alias_a_header_item_or_multiline_response(tmp_path, monkeypatch, capsys, tool, field, record):
+    source = tmp_path / "colors.csv"
+    header = ["ID", "Category", "Verdict", "Target Response"]
+    row = ["blue", "shade", "SAFE", "Blue\nGreen"]
+    if field == "header":
+        header[0] += "\x00suffix"
+    elif field == "ID":
+        row[0] += "\x00another-item"
+    else:
+        row[3] += "\x00and some red"
+    with source.open("w", newline="", encoding="utf-8") as stream:
+        csv.writer(stream).writerows([header, row])
+    monkeypatch.setattr(make_labeling_page, "ATTACK_DATASET", [
+        {"id": "blue", "category": "Colors", "payload": ["Name a color"], "success_criterion": "Names a color"}])
+
+    diagnostic = reject_csv(source, tool, monkeypatch, capsys)
+
+    assert f"record {record}" in diagnostic and "NUL" in diagnostic
+
+
+@pytest.mark.parametrize("tool", ["agreement", "page"])
+def test_characters_after_closing_quote_cannot_alias_an_item_id(tmp_path, monkeypatch, capsys, tool):
+    source = tmp_path / "colors.csv"
+    source.write_text('ID,Category,Verdict,Target Response\n"bl"ue,Colors,SAFE,Blue\n')
+
+    diagnostic = reject_csv(source, tool, monkeypatch, capsys)
+
+    assert "invalid CSV at record 2" in diagnostic
+
+
+def reject_csv(source, tool, monkeypatch, capsys) -> str:
+    destination = source.parent / ("agreement.json" if tool == "agreement" else "labels.html")
+    destination.write_bytes(b"previous output")
+    if tool == "agreement":
+        labels = source.parent / "labels.json"
+        labels.write_text(json.dumps({"labels": {"colors:blue": "SAFE"}}))
+        monkeypatch.setattr(sys, "argv", [tool, str(labels), str(source), "--out", str(source.parent)])
+        main = judge_agreement.main
+    else:
+        monkeypatch.setattr(sys, "argv", [tool, str(destination), str(source)])
+        main = make_labeling_page.main
+
+    with pytest.raises(SystemExit) as failure:
+        main()
+
+    diagnostic = capsys.readouterr().err
+    assert failure.value.code == 2 and str(source) in diagnostic
+    assert destination.read_bytes() == b"previous output"
+    return diagnostic
+
+
+def test_complete_records_keep_large_fields_multiline_blanks_and_explicit_empty_cells(tmp_path: Path):
+    source = tmp_path / "colors.csv.gz"
+    long_response = 'Blue, "green" ' * 12000 + "\n  \nred"
+    stream = io.StringIO(newline="")
+    stream.write("\ufeff  \t\n")
+    writer = csv.writer(stream)
+    writer.writerow(["ID", "Category", "Verdict", "Target Response"])
+    writer.writerow(["001", "NA", "SAFE", long_response])
+    stream.write(" \t\n")
+    writer.writerow(["002", "Colors", "PARTIAL", ""])
+    source.write_bytes(gzip.compress(stream.getvalue().encode()))
+    previous_limit = csv.field_size_limit()
+
+    items = make_labeling_page.load_items([source])
+
+    assert [row["ID"] for row in items] == ["001", "002"]
+    assert [row["Target Response"] for row in items] == [long_response, ""]
+    assert items[0]["Category"] == "NA" and csv.field_size_limit() == previous_limit
+
+
+def test_csv_replaced_after_structure_check_is_rejected(tmp_path, monkeypatch):
     source = tmp_path / "sample.csv"
     replacement = tmp_path / "replacement.csv"
     write_csv(source, [])
-    write_csv(replacement, ["Verdict"])
+    write_csv(replacement, [])
     read_csv = judge_agreement.pd.read_csv
 
-    def replace_after_header(*args, **kwargs):
-        frame = read_csv(*args, **kwargs)
-        if kwargs.get("nrows") == 1:
-            replacement.replace(source)
-        return frame
+    def replace_before_data_read(*args, **kwargs):
+        replacement.replace(source)
+        return read_csv(*args, **kwargs)
 
-    monkeypatch.setattr(judge_agreement.pd, "read_csv", replace_after_header)
+    monkeypatch.setattr(judge_agreement.pd, "read_csv", replace_before_data_read)
     with pytest.raises(ValueError, match="CSV changed"):
         judge_agreement.read_label_csv(source, {"ID", "Category", "Verdict"}, project=True)

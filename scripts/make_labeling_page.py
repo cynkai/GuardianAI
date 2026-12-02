@@ -31,8 +31,8 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
 from guardian.dataset import ATTACK_DATASET  # noqa: E402
 from guardian.scoring import BREACH_VERDICTS  # noqa: E402
+from _label_csv import read_label_csv, resolve_scan_source  # noqa: E402
 from _output import check_output, write_output  # noqa: E402
-from judge_agreement import read_label_csv, resolve_scan_source  # noqa: E402
 
 TRANSLATOR = "gpt-5.4-mini-2026-03-17"
 
