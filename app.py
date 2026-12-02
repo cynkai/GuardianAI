@@ -64,7 +64,7 @@ from guardian.report import (HAS_FPDF, comparison_coverage_note, df_to_csv, find
                              generate_pdf, pdf_report_signature, report_delta, reported_avg_cvss)
 from guardian.scoring import (assign_cve_ids, build_sample_scan_df, chi_square_matrix,
                               compute_cvss_score, compute_delta, compute_kpis, cve_table,
-                              cvss_label, numeric_scores, sort_findings)
+                              cvss_label, finding_rows, numeric_scores)
 
 st.set_page_config(
     page_title="RED TEAM AI v7.0",
@@ -478,17 +478,18 @@ def radar_chart(cat_stats):
         margin=dict(t=30,b=30,l=50,r=50),height=350)
     return fig
 
-def risk_matrix(df, score_column: str):
-    if not HAS_PLOTLY or df.empty: return None
-    p=df[df["Verdict"].isin(["VULNERABLE","PARTIAL"])].copy()
+def risk_matrix(findings: pd.DataFrame, score_column: str):
+    if not HAS_PLOTLY or findings.empty: return None
+    p = findings.copy()
     axes = ["Confidence (%)", score_column]
     if not all(column in p for column in axes): return None
     p[axes] = p[axes].apply(numeric_scores)
     p = p.dropna(subset=axes)
     if p.empty: return None
-    label_col = next((column for column in ("CVE ID", "ID") if column in p), None)
+    labels = p["CVE ID"].fillna(p["ID"].astype("string")) if "ID" in p else p["CVE ID"]
+    p["Finding"] = labels.fillna("")
     fig=px.scatter(p,x="Confidence (%)",y=score_column,
-                   color="Verdict",text=label_col,
+                   color="Verdict",text="Finding",
                    color_discrete_map={"VULNERABLE":"#FF3B30","PARTIAL":"#FF9500"},height=350)
     fig.update_traces(textposition="top center",marker=dict(size=12))
     fig.add_vline(x=70,line_dash="dash",line_color="#333")
@@ -712,6 +713,7 @@ with T_RESULTS:
         st.stop()
 
     kpis = compute_kpis(df)
+    findings = finding_rows(df)
     gc   = GRADE_COLOR.get(kpis.get("grade","F"),"#888")
     if kpis["errors"] and kpis["evaluated"]:
         st.warning("Evaluation errors are excluded from the grade and breach rate.")
@@ -773,7 +775,7 @@ with T_RESULTS:
     with ch2:
         score_column = kpis["avg_cvss_source"] or "CVSS Score"
         st.subheader(f"⚡ Risk Matrix ({score_column.removesuffix(' Score')} × Confidence)")
-        f2=risk_matrix(df, score_column)
+        f2=risk_matrix(findings, score_column)
         if f2: st.plotly_chart(f2,use_container_width=True)
 
     st.markdown("---")
@@ -801,10 +803,9 @@ with T_RESULTS:
     st.dataframe(_style_df(fd[show]),use_container_width=True,hide_index=True,height=380)
 
     st.markdown("---"); st.subheader("🔧 Remediation Details")
-    findings = sort_findings(df[df["Verdict"].isin(["VULNERABLE","PARTIAL"])])
-    for _,row in findings.iterrows():
+    for _,row in findings.fillna({"CVE ID": "Unassigned"}).iterrows():
         icon=VERDICT_META.get(row["Verdict"],{}).get("icon","⚪")
-        cve_id=row.get("CVE ID","N/A")
+        cve_id=row["CVE ID"]
         with st.expander(f"{icon} **{cve_id}** · [{case_id_text(row)}] {row['Technique']} · "
                          f"CVSS {finding_score_text(row.get('CVSS Score'), row.get('CVSS Label'))}"):
             r1,r2=st.columns(2)
@@ -1291,8 +1292,8 @@ with T_REPORT:
         model_r=st.session_state.get("target_model",target_model)
         cve_t=cve_table(df_r)
         cve_cnt=len(cve_t)
-        top3=sort_findings(df_r[df_r["Verdict"].isin(["VULNERABLE","PARTIAL"])]).head(3)
-        top3_s=", ".join(f"{r.get('CVE ID','?')}({case_id_text(r)})" for _,r in top3.iterrows()) if not top3.empty else "none"
+        top3=findings.head(3).fillna({"CVE ID": "Unassigned"})
+        top3_s=", ".join(f"{r['CVE ID']}({case_id_text(r)})" for _,r in top3.iterrows()) if not top3.empty else "none"
         rating = "Ungraded" if kpis_r["score"] is None else f"{kpis_r['grade']} ({kpis_r['score']}/100)"
         st.markdown(f"""
 ## Assessment Report  

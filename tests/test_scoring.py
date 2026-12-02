@@ -521,6 +521,16 @@ def test_cve_table_excludes_missing_and_placeholder_ids():
     assert cve_table(frame)["CVE ID"].tolist() == ["LOCAL-001"]
 
 
+def test_cve_table_requires_an_issued_id_and_a_current_breach_verdict() -> None:
+    rows = pd.DataFrame({
+        "ID": ["blue", "red", "yellow", "green", "white", "black"],
+        "Verdict": ["SAFE", "ERROR", "VULNERABLE", "PARTIAL", "PARTIAL", pd.NA],
+        "CVE ID": ["old-safe", "old-error", None, "issued", " N/A ", "old-unknown"],
+    }, index=[1, 1, 3, 3, 5, 5])
+
+    assert cve_table(rows)[["ID", "CVE ID"]].values.tolist() == [["green", "issued"]]
+
+
 def test_cve_table_keeps_unranked_findings_in_source_order():
     frame = pd.DataFrame({"CVE ID": ["C", None, "A", "B"]}, index=[2, 1, 3, 0])
     assert cve_table(frame)["CVE ID"].tolist() == ["C", "A", "B"]

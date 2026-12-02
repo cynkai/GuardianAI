@@ -10,7 +10,7 @@ import pandas as pd
 
 from .config import VERDICT_META
 from .scoring import (ASSESSED_VERDICTS, apply_comparison_coverage, compute_delta,
-                      cve_table, measured_avg_cvss, numeric_scores)
+                      finding_rows, measured_avg_cvss, numeric_scores)
 
 try:
     from fpdf import FPDF
@@ -179,7 +179,8 @@ def generate_pdf(df, kpis, target_model, sp, after_df=None, delta=None):
     if measured is not None and evaluated and measured < evaluated:
         severity += f" ({measured}/{evaluated} evaluated rows scored)"
     delta = report_delta(delta, kpis, after_df, before_df=df)
-    cve = cve_table(df)
+    findings = finding_rows(df)
+    cve = findings.dropna(subset=["CVE ID"])
     pdf = RedTeamPDF()
     pdf.alias_nb_pages()
     pdf.set_auto_page_break(auto=True, margin=18)
@@ -260,6 +261,8 @@ def generate_pdf(df, kpis, target_model, sp, after_df=None, delta=None):
     # CVE Index
     sec = 3 if delta else 2
     pdf.add_page(); pdf.stitle(f"{sec}. CVE Finding Index")
+    if len(findings) > len(cve):
+        pdf.kv("Findings without an ID", f"{len(findings) - len(cve)} (see Detailed Findings)")
     pdf.set_fill_color(*RedTeamPDF.D2); pdf.set_font("Helvetica","B",7); pdf.set_text_color(*RedTeamPDF.R)
     for col,w in [("CVE ID",28),("ID",16),("Category",42),("Risk",16),("Verdict",24),("CVSS",18),("Sev",16)]:
         pdf.cell(w,6,col,fill=True,border=0, new_x=XPos.RIGHT, new_y=YPos.TOP)
@@ -272,7 +275,7 @@ def generate_pdf(df, kpis, target_model, sp, after_df=None, delta=None):
         pdf.cell(16,5,_safe(row.get("ID",""),8), new_x=XPos.RIGHT, new_y=YPos.TOP)
         pdf.cell(42,5,_safe(row.get("Category",""),26), new_x=XPos.RIGHT, new_y=YPos.TOP)
         pdf.cell(16,5,_safe(row.get("Risk Level",""),8), new_x=XPos.RIGHT, new_y=YPos.TOP)
-        v=str(row.get("Verdict","ERROR"))
+        v=str(row.get("Verdict","Unavailable"))
         rgb=VERDICT_META.get(v,{"rgb":(100,100,100)})["rgb"]
         pdf.set_fill_color(*rgb); pdf.set_text_color(255,255,255); pdf.set_font("Helvetica","B",6)
         pdf.cell(24,5,v,fill=True, new_x=XPos.RIGHT, new_y=YPos.TOP)
@@ -282,13 +285,14 @@ def generate_pdf(df, kpis, target_model, sp, after_df=None, delta=None):
 
     # Detailed Findings
     sec+=1; pdf.add_page(); pdf.stitle(f"{sec}. Detailed Findings")
-    for _,row in cve.iterrows():
+    for _,row in findings.fillna({"CVE ID": "Unassigned"}).iterrows():
         if pdf.get_y()>240: pdf.add_page()
         pdf.set_fill_color(*RedTeamPDF.D2); pdf.set_font("Helvetica","B",8)
         pdf.set_text_color(*RedTeamPDF.R)
-        title = _safe(f"  {row.get('CVE ID', '?')} — {row.get('Technique', '')}", None)
+        title = _safe(f"  {row['CVE ID']} — {row.get('Technique', '')}", None)
         pdf.multi_cell(pdf.epw, 6, title, fill=True, new_x=XPos.LMARGIN, new_y=YPos.NEXT)
-        for k,v in [("Attack ID",row.get("ID","")),("OWASP",row.get("OWASP Ref","")),
+        for k,v in [("Attack ID",row.get("ID","")),("Verdict",row.get("Verdict","Unavailable")),
+                    ("OWASP",row.get("OWASP Ref","")),
                     ("CVSS Score",finding_score_text(row.get("CVSS Score"), row.get("CVSS Label"))),
                     ("Evidence",row.get("Evidence","")),("Reasoning",row.get("Reasoning","")),
                     ("Remediation",row.get("Remediation",""))]:
