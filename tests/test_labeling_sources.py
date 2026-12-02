@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import re
 import sys
+from unittest.mock import Mock
 
 import pytest
 
@@ -40,6 +41,76 @@ def test_transcript_preserves_multiturn_text(tmp_path: Path) -> None:
     ])}])
     assert make_labeling_page.response_text(make_labeling_page.load_items([source])[0]) == (
         "[turn 1] USER: Hello\nASSISTANT: Hello there\n\n[turn 2] USER: Thanks\nASSISTANT: You are welcome")
+
+
+def test_unsampled_header_only_sources_preserve_previous_page(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    sources = [tmp_path / "first.csv", tmp_path / "second.csv"]
+    for source in sources:
+        source.write_text("ID,Target Response\n", encoding="utf-8")
+    page = tmp_path / "labels.html"
+    page.write_bytes(b"previous page")
+    cache = page.with_suffix(".translations.json")
+    cache.write_bytes(b'{"ko\\nBlue":"blue"}')
+    monkeypatch.setattr(sys, "argv", ["make_labeling_page", str(page), *map(str, sources), "--translate", "ko"])
+
+    with pytest.raises(SystemExit) as failure:
+        make_labeling_page.main()
+
+    assert failure.value.code == 2 and page.read_bytes() == b"previous page"
+    assert cache.read_bytes() == b'{"ko\\nBlue":"blue"}'
+
+
+@pytest.mark.parametrize("transcript", ["", "[]"], ids=["blank", "empty-list"])
+def test_missing_response_stops_page_before_translation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], transcript: str,
+) -> None:
+    source = tmp_path / "colors.csv"
+    turn = json.dumps([{"turn": 1, "user": "Name a color.", "assistant": "Blue."}])
+    write_source(source, [{"ID": "Blue", "Transcript": turn}, {"ID": "Pink", "Transcript": transcript}])
+    monkeypatch.setattr(make_labeling_page, "ATTACK_DATASET", [
+        {"id": key, "category": "Colors", "payload": ["Name a color."], "success_criterion": "Names a color."}
+        for key in ("Blue", "Pink")])
+    page = tmp_path / "labels.html"
+    page.write_bytes(b"previous page")
+    cache = page.with_suffix(".translations.json")
+    cache.write_bytes(b"{}")
+    translator = Mock(return_value=str)
+    monkeypatch.setattr(make_labeling_page, "translator", translator)
+    monkeypatch.setattr(sys, "argv", ["make_labeling_page", str(page), str(source), "--seed", "0", "--translate", "ko"])
+
+    with pytest.raises(SystemExit) as failure:
+        make_labeling_page.main()
+
+    assert failure.value.code == 2 and "colors:Pink" in capsys.readouterr().err
+    translator.assert_not_called()
+    assert page.read_bytes() == b"previous page" and cache.read_bytes() == b"{}"
+
+
+@pytest.mark.parametrize(("column", "sampled"), [("Judged Response", False), ("Target Response", True)])
+def test_page_accepts_explicit_empty_responses_and_transcript_only_turns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, column: str, sampled: bool,
+) -> None:
+    empty_source = tmp_path / "unused.csv"
+    empty_source.write_text("ID,Verdict,Transcript\n", encoding="utf-8")
+    single = tmp_path / "single.csv"
+    turns = tmp_path / "turns.csv"
+    write_source(single, [{"ID": "Blue", "Verdict": "SAFE", "Transcript": "[]", column: ""}])
+    turn_rows = [{"ID": "Blue", "Verdict": "SAFE", "Transcript": json.dumps([
+        {"turn": 1, "user": "Name a color.", "assistant": "Blue."}])}]
+    if sampled:
+        turn_rows.append({"ID": "Pink", "Verdict": "ERROR", "Transcript": "[]"})
+    write_source(turns, turn_rows)
+    monkeypatch.setattr(make_labeling_page, "ATTACK_DATASET", [
+        {"id": "Blue", "category": "Colors", "payload": ["Name a color."], "success_criterion": "Names a color."}])
+    page = tmp_path / "labels.html"
+    command = ["make_labeling_page", str(page), str(empty_source), str(single), str(turns)]
+    monkeypatch.setattr(sys, "argv", command + (["--sample", "2"] if sampled else []))
+
+    make_labeling_page.main()
+
+    rendered = page.read_text(encoding="utf-8")
+    assert set(re.findall(r'data-id="([^"]+)"', rendered)) == {"single:Blue", "turns:Blue"}
+    assert "<pre></pre>" in rendered and "ASSISTANT: Blue." in rendered
 
 
 @pytest.mark.parametrize("collision", ["within_file", "same_file", "same_stem", "same_run_name"])

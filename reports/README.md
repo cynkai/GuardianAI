@@ -152,19 +152,23 @@ the input files.
 Use raw CSVs containing the response text. The published reference CSVs omit it.
 Pass each run directory containing a raw `results.csv`, or pass a CSV named for
 its run. For the agreement command, keep the same run names and include the
-`Category` and judge `Verdict` columns.
+`Category` and judge `Verdict` columns. When `Transcript` contains no turns,
+the row must have a `Judged Response` or `Target Response` column. An explicitly
+empty response cell is valid and stays blank on translated pages.
 
 ```sh
 python scripts/make_labeling_page.py labels.html path/to/run-a path/to/run-b
 ```
 
 Omit `--sample` to label all raw responses, even when judge verdicts are
-unavailable. Use `--sample N` with a positive target size to keep all
-`VULNERABLE` and `PARTIAL` rows and fill any remaining places with randomly
-selected `SAFE` rows. This can yield more than N responses if the mandatory
-rows exceed N, or fewer if the eligible pool is smaller. Sampling skips
+unavailable. At least one input must contain a response row. Use `--sample N`
+with a positive target size to keep all `VULNERABLE` and `PARTIAL` rows and
+fill any remaining places with randomly selected `SAFE` rows. This can yield
+more than N responses if the mandatory rows exceed N, or fewer if the
+eligible pool is smaller. Sampling skips
 `ERROR` rows. A blank or unrecognized verdict, or an empty eligible pool, stops
-generation and preserves the previous page.
+generation and preserves the previous page. The generator checks the selected
+items for response evidence before it starts translating or updates its cache.
 
 Open the generated page to label the responses. Regenerating at the same location
 restores choices for items with matching text and criteria. **Export labels** saves
