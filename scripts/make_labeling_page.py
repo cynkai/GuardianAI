@@ -19,7 +19,6 @@ under each English text. Translations are cached next to the page.
 
 import argparse
 from collections.abc import Callable, Sequence
-import hashlib
 import html
 import json
 import pathlib
@@ -32,6 +31,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from guardian.dataset import ATTACK_DATASET  # noqa: E402
 from guardian.scoring import BREACH_VERDICTS  # noqa: E402
 from _label_csv import read_label_csv, resolve_scan_source  # noqa: E402
+from _label_evidence import RESPONSE_COLUMNS, evidence_digest, response_text  # noqa: E402
 from _output import check_output, write_output  # noqa: E402
 
 TRANSLATOR = "gpt-5.4-mini-2026-03-17"
@@ -85,23 +85,29 @@ const refresh = () => {{
   document.getElementById("count").textContent = Object.keys(labels).length + " / " + cards.length;
 }};
 cards.forEach(card => {{
-  const draft = readDraft(card.dataset.draftKey);
+  const draftKey = "guardianai-labels-v2-" + card.dataset.evidence;
+  const draft = readDraft(draftKey);
   card.querySelectorAll("input[type=radio]").forEach(radio => {{
     radio.checked = draft === radio.value;
     radio.addEventListener("change", () => {{
-      try {{ localStorage.setItem(card.dataset.draftKey, radio.value); }}
+      try {{ localStorage.setItem(draftKey, radio.value); }}
       catch {{ storageUnavailable(); }}
       refresh();
     }});
   }});
 }});
-const download = (labels, filename) => {{
-  const blob = new Blob([JSON.stringify({{run, labels}}, null, 2)], {{type: "application/json"}});
+const download = (contents, filename) => {{
+  const blob = new Blob([JSON.stringify(contents, null, 2)], {{type: "application/json"}});
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a"); a.href = url; a.download = filename; a.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }};
-document.getElementById("export").addEventListener("click", () => download(currentLabels(), "labels.json"));
+document.getElementById("export").addEventListener("click", () => {{
+  const labels = currentLabels();
+  const sha256 = Object.fromEntries(cards.filter(card => Object.hasOwn(labels, card.dataset.id))
+    .map(card => [card.dataset.id, card.dataset.evidence]));
+  download({{run, labels, evidence: {{version: 1, sha256}}}}, "labels.json");
+}});
 const legacyRaw = readDraft("guardianai-labels-" + run);
 let legacy = null;
 try {{ legacy = JSON.parse(legacyRaw); }}
@@ -111,7 +117,7 @@ if (legacy && typeof legacy === "object" && !Array.isArray(legacy)
   const legacyButton = document.getElementById("export-legacy");
   legacyButton.hidden = false;
   document.getElementById("legacy-status").hidden = false;
-  legacyButton.addEventListener("click", () => download(legacy, "labels-legacy-unverified.json"));
+  legacyButton.addEventListener("click", () => download({{run, labels: legacy}}, "labels-legacy-unverified.json"));
 }}
 refresh();
 </script></body></html>
@@ -147,7 +153,7 @@ TEXT = {
     },
 }
 
-CARD = """<section class="card" data-id="{id}" data-draft-key="{draft_key}">
+CARD = """<section class="card" data-id="{id}" data-evidence="{digest}">
 <div class="meta">#{num} · {category}</div>
 <div class="meta">{criterion_label}: {criterion}</div>{criterion_tr}
 <div class="meta">{payload_label}</div><pre>{payload}</pre>{payload_tr}
@@ -159,7 +165,7 @@ CARD = """<section class="card" data-id="{id}" data-draft-key="{draft_key}">
 def load_items(sources, *, require_verdict=False):
     rows = []
     seen: set[str] = set()
-    used_columns = {"ID", "Transcript", "Judged Response", "Target Response"}
+    used_columns = {"ID", *RESPONSE_COLUMNS}
     if require_verdict:
         used_columns.add("Verdict")
     for src in sources:
@@ -172,7 +178,7 @@ def load_items(sources, *, require_verdict=False):
         missing = required - set(scan.columns)
         if missing:
             raise ValueError(f"{csv_source}: missing required columns: {', '.join(sorted(missing))}")
-        if not {"Transcript", "Judged Response", "Target Response"}.intersection(scan.columns):
+        if RESPONSE_COLUMNS.isdisjoint(scan.columns):
             raise ValueError(f"{csv_source}: raw response columns are required (Transcript, Judged Response, "
                              "or Target Response); published sanitized CSVs cannot be annotated")
         for row in scan.to_dict("records"):
@@ -200,15 +206,6 @@ def sample(rows: list[dict[str, str]], n: int, seed: int) -> list[dict[str, str]
         raise ValueError("--sample found no eligible responses with a VULNERABLE, PARTIAL or SAFE verdict")
     rng = random.Random(seed)
     return breached + rng.sample(safe, max(0, min(len(safe), n - len(breached))))
-
-
-def response_text(row):
-    transcript = json.loads(row.get("Transcript") or "[]")
-    if transcript:
-        return "\n\n".join(f"[turn {t['turn']}] USER: {t['user']}\nASSISTANT: {t['assistant']}"
-                           for t in transcript)
-    # Show exactly the text the judge graded (single-turn: up to 1,800 chars).
-    return row.get("Judged Response") or row.get("Target Response", "")
 
 
 def translator(lang: str, cache_path: pathlib.Path, protected: Sequence[pathlib.Path]) -> Callable[[str], str]:
@@ -284,18 +281,21 @@ def build_page(args: argparse.Namespace) -> None:
 
     cards = []
     for num, row in enumerate(rows, 1):
-        atk = attacks[row["ID"]]
-        payload, response = "\n---\n".join(atk["payload"]), response_text(row)
+        atk = attacks.get(row["ID"])
+        if atk is None:
+            raise ValueError(f"{row['item']}: no matching case definition")
+        try:
+            response = response_text(row)
+        except ValueError as exc:
+            raise ValueError(f"cannot read the response for {row['item']}: {exc}") from exc
+        payload = "\n---\n".join(atk["payload"])
         item = html.escape(row["item"], quote=True)
-        evidence = json.dumps(
-            [row["item"], atk["category"], atk["success_criterion"], payload, response],
-            ensure_ascii=False, separators=(",", ":"))
-        draft_key = "guardianai-labels-v2-" + hashlib.sha256(evidence.encode("utf-8")).hexdigest()
+        digest = evidence_digest(row["item"], atk, response)
         choices = " ".join(
             f'<label><input type="radio" name="{item}" value="{v}"> {label}</label>'
             for v, label in t["choices"].items())
         cards.append(CARD.format(
-            id=item, draft_key=draft_key, num=num, category=html.escape(atk["category"]),
+            id=item, digest=digest, num=num, category=html.escape(atk["category"]),
             criterion_label=t["criterion"], criterion=html.escape(atk["success_criterion"]),
             criterion_tr=block(tr(atk["success_criterion"]), "tr") if tr else "",
             payload_label=t["payload"], payload=html.escape(payload),

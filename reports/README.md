@@ -168,8 +168,20 @@ generation and preserves the previous page.
 
 Open the generated page to label the responses. Regenerating at the same location
 restores choices for items with matching text and criteria. **Export labels** saves
-the selected responses on the current page, including work in progress. When an
-older draft is available, the page offers a separate download for manual review.
+the selected responses on the current page, including work in progress. Each
+selected label includes a SHA-256 digest of its item key, catalog category,
+success criterion, prompt text and displayed response. When an older draft is
+available, the page offers a separate download for manual review.
+
+To compare a new export, give `judge_agreement.py` the original raw CSVs under
+the same run names. For every matched label, the tool re-creates the digest using
+the current case definition and response. A changed response or criterion stops
+the comparison and preserves the previous report. A judge can change its verdict
+on the same evidence. The report's `evidence_verified` count includes matched
+items whose judge verdict is `ERROR`. Those items stay outside the agreement rate.
+Disagreements use the category shown to the reviewer. Historical label files
+without digests still match by run name and item ID and use the CSV category,
+as in the published example above.
 
 Give the HTML page and its optional `.translations.json` cache paths distinct
 from each other and from every source CSV. The generator checks for links to
