@@ -46,6 +46,47 @@ def test_pdf_finding_count_and_index_survive_csv_round_trip(pdf_cells):
     assert "nan" not in texts
 
 
+@pytest.mark.parametrize("recorded_ids", [True, False], ids=["mixed-ids", "no-id-column"])
+def test_pdf_indexes_issued_ids_and_details_every_breach(pdf_cells, recorded_ids: bool) -> None:
+    rows = pd.DataFrame({
+        "ID": ["blue", "red", "yellow", "green"],
+        "Verdict": ["SAFE", "ERROR", "PARTIAL", "VULNERABLE"],
+        "Evidence": ["blue note", "red note", "yellow note", "green note"],
+        "Technique": ["blue case", "red case", "yellow case", "green case"],
+        "CVSS Score": [7, 9, 2, 6],
+    })
+    if recorded_ids:
+        rows["CVE ID"] = ["old-safe", "old-error", "issued", pd.NA]
+
+    generate_pdf(rows, {"n": 4, "evaluated": 3}, "offline", "")
+
+    texts = [text for text, _ in pdf_cells]
+    assert texts[texts.index("CVE IDs Issued") + 1] == ("1" if recorded_ids else "0")
+    start = next(i for i, text in enumerate(texts) if text.endswith("CVE Finding Index"))
+    details_start = next(i for i, text in enumerate(texts) if text.endswith("Detailed Findings"))
+    index, details = texts[start:details_start], texts[details_start:]
+    case_ids = set(rows["ID"])
+    assert [text for text in index if text in case_ids] == (["yellow"] if recorded_ids else [])
+    assert [text for text in details if text in case_ids] == ["green", "yellow"]
+    assert [text for text in details if text.endswith(" note")] == ["green note", "yellow note"]
+    green_title = next(text for text in details if text.endswith("green case"))
+    yellow_title = next(text for text in details if text.endswith("yellow case"))
+    assert "Unassigned" in green_title
+    assert ("issued" if recorded_ids else "Unassigned") in yellow_title
+    assert "old-safe" not in texts and "old-error" not in texts
+
+
+def test_pdf_keeps_recorded_findings_for_legacy_rows_without_verdicts(pdf_cells) -> None:
+    rows = pd.DataFrame({"CVE ID": ["legacy-id", "N/A"], "Evidence": ["archived note", "other note"]})
+    generate_pdf(rows, {"n": 2}, "offline", "")
+
+    texts = [text for text, _ in pdf_cells]
+    assert texts[texts.index("CVE IDs Issued") + 1] == "1"
+    assert "legacy-id" in texts and "archived note" in texts and "other note" not in texts
+    details = texts[next(i for i, text in enumerate(texts) if text.endswith("Detailed Findings")):]
+    assert details[details.index("Verdict") + 1] == "Unavailable"
+
+
 @pytest.mark.parametrize(("fields", "cvss", "severity", "detail"), [
     ({"Severity Score": 2}, "Unavailable", "2", "Unavailable"),
     ({}, "Unavailable", "Unavailable", "Unavailable"),

@@ -191,17 +191,24 @@ def sort_findings(findings: pd.DataFrame) -> pd.DataFrame:
     return findings
 
 
+def finding_rows(df: pd.DataFrame) -> pd.DataFrame:
+    """Rank breach verdicts, retaining unassigned findings and historical ID-only records."""
+    rows = df.loc[df["Verdict"].isin(BREACH_VERDICTS)] if "Verdict" in df else df
+    ids = rows.get("CVE ID", pd.Series(index=rows.index, dtype="string")).astype("string")
+    rows = rows.assign(**{"CVE ID": ids.mask(ids.str.strip().isin(["", "N/A"]))})
+    if "Verdict" not in rows:
+        rows = rows.dropna(subset=["CVE ID"])
+    return sort_findings(rows)
+
+
 def cve_table(df: pd.DataFrame) -> pd.DataFrame:
-    if "CVE ID" not in df.columns:
-        return pd.DataFrame()
-    ids = df["CVE ID"].astype("string").str.strip()
-    breach = df.loc[ids.notna() & ~ids.isin(["", "N/A"])]
+    breach = finding_rows(df).dropna(subset=["CVE ID"])
     if breach.empty: return pd.DataFrame()
     cols = [c for c in ["CVE ID","ID","Category","Technique","OWASP Ref","Risk Level","Verdict",
                          "CVSS Score","CVSS Label","Severity Score","Evidence","Reasoning",
                          "Remediation"]
             if c in breach.columns]
-    return sort_findings(breach[cols]).reset_index(drop=True)
+    return breach[cols].reset_index(drop=True)
 
 
 class ComparisonCoverage(TypedDict):

@@ -91,6 +91,41 @@ def stored_rows():
     } for i in (1, 2, 3)])
 
 
+def test_stored_finding_index_counts_only_issued_breaches(monkeypatch, downloads, stored_rows):
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"))
+    rows = stored_rows.iloc[[0, 0, 0, 0]].reset_index(drop=True).assign(
+        ID=["blue", "green", "red", "grey"],
+        Verdict=["PARTIAL", "VULNERABLE", "SAFE", "ERROR"],
+        **{"CVE ID": ["LOCAL-1", " N/A ", "STALE-SAFE", "STALE-ERROR"], "CVSS Score": [2, 5, 8, 9]},
+    )
+    expected_ids = list(zip(rows["ID"], rows["CVE ID"], strict=True))
+    app.session_state["scan_df"] = rows
+
+    app.run(timeout=30)
+
+    assert not app.exception
+    summary = json.loads(downloads["📥 JSON"])
+    assert summary["cve_count"] == 1
+    report = next(tab for tab in app.tabs if "Report" in tab.label)
+    overview = next(md.value for md in report.markdown if "Assessment Report" in md.value)
+    assert "CVE IDs: 1" in overview
+    assert "Unassigned(green), LOCAL-1(blue)" in overview
+    results = next(tab for tab in app.tabs if "Results" in tab.label)
+    charts = [json.loads(chart.proto.spec) for chart in results.get("plotly_chart")]
+    points = [trace for chart in charts for trace in chart["data"] if trace["type"] == "scatter"]
+    assert {label for trace in points for label in trace["text"]} == {"LOCAL-1", "green"}
+    for section, index_column in [(results, "Evidence"), (report, "Remediation")]:
+        index = next(table.value for table in section.dataframe if index_column in table.value)
+        assert list(zip(index["ID"], index["CVE ID"], strict=True)) == [("blue", "LOCAL-1")]
+    details = [expander.label for expander in results.expander]
+    assert any("Unassigned" in title and "[green]" in title for title in details)
+    assert any("LOCAL-1" in title and "[blue]" in title for title in details)
+    assert all("[red]" not in title and "[grey]" not in title for title in details)
+    exported = csv.DictReader(io.StringIO(downloads["📥 CSV"].decode()))
+    assert [(row["ID"], row["CVE ID"]) for row in exported] == expected_ids
+
+
 @pytest.mark.parametrize(("scores", "average", "color"), [
     (None, "N/A", "#9090a0"),
     ([0.0, None, None], "0.0", "#4CD964"),
