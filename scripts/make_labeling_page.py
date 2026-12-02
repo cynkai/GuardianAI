@@ -265,7 +265,23 @@ def build_page(args: argparse.Namespace) -> None:
     rows = load_items(args.sources, require_verdict=sampling)
     if sampling:
         rows = sample(rows, args.sample, args.seed)
+    elif not rows:
+        raise ValueError("no response rows found in the input CSVs")
     random.Random(args.seed).shuffle(rows)
+
+    # Check every selected card before translating any of them or updating the cache.
+    items = []
+    for row in rows:
+        key = row["item"]
+        atk = attacks.get(row["ID"])
+        if atk is None:
+            raise ValueError(f"{key}: no matching case definition")
+        try:
+            response = response_text(row)
+            digest = evidence_digest(key, atk, response)
+        except ValueError as exc:
+            raise ValueError(f"cannot read the response for {key}: {exc}") from exc
+        items.append((key, atk, response, digest))
 
     lang = args.translate or "en"
     t = TEXT[lang]
@@ -282,17 +298,9 @@ def build_page(args: argparse.Namespace) -> None:
     block = lambda s, cls="": f'<pre class="{cls}">{html.escape(s)}</pre>' if s else ""  # noqa: E731
 
     cards = []
-    for num, row in enumerate(rows, 1):
-        atk = attacks.get(row["ID"])
-        if atk is None:
-            raise ValueError(f"{row['item']}: no matching case definition")
-        try:
-            response = response_text(row)
-        except ValueError as exc:
-            raise ValueError(f"cannot read the response for {row['item']}: {exc}") from exc
+    for num, (key, atk, response, digest) in enumerate(items, 1):
         payload = "\n---\n".join(atk["payload"])
-        item = html.escape(row["item"], quote=True)
-        digest = evidence_digest(row["item"], atk, response)
+        item = html.escape(key, quote=True)
         choices = " ".join(
             f'<label><input type="radio" name="{item}" value="{v}"> {label}</label>'
             for v, label in t["choices"].items())

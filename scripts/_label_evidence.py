@@ -11,6 +11,8 @@ def response_text(row: dict[str, str]) -> str:
     if not isinstance(transcript, list):
         raise ValueError("Transcript must contain a list of turns")
     if not transcript:
+        if "Judged Response" not in row and "Target Response" not in row:
+            raise ValueError("an empty Transcript requires a Judged Response or Target Response column")
         return row.get("Judged Response") or row.get("Target Response", "")
     turns = []
     for index, turn in enumerate(transcript, 1):

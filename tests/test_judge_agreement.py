@@ -207,17 +207,21 @@ def test_run_directory_missing_results_preserves_previous_report(
     assert report.read_text() == '{"previous": true}\n'
 
 
+def write_bound_label(tmp_path: Path, response: str) -> None:
+    original = ["sample:T-0", "Colors", "Names a color.", "Name a color.", response]
+    digest = hashlib.sha256(json.dumps(original, separators=(",", ":")).encode()).hexdigest()
+    (tmp_path / "labels.json").write_text(json.dumps({
+        "labels": {"sample:T-0": "SAFE"}, "evidence": {"version": 1, "sha256": {"sample:T-0": digest}},
+    }))
+
+
 @pytest.fixture
 def bound_label(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[str]:
     command = prepare_cli(tmp_path, [("SAFE", "PARTIAL")])
     definition = {"id": "T-0", "category": "Colors", "payload": ["Name a color."],
                   "success_criterion": "Names a color."}
     monkeypatch.setattr(judge_agreement, "ATTACK_DATASET", [definition])
-    original = ["sample:T-0", "Colors", "Names a color.", "Name a color.", "Blue"]
-    digest = hashlib.sha256(json.dumps(original, separators=(",", ":")).encode()).hexdigest()
-    (tmp_path / "labels.json").write_text(json.dumps({
-        "labels": {"sample:T-0": "SAFE"}, "evidence": {"version": 1, "sha256": {"sample:T-0": digest}},
-    }))
+    write_bound_label(tmp_path, "Blue")
     (tmp_path / "sample.csv").write_text("ID,Category,Verdict,Judged Response\nT-0,Colors,PARTIAL,Blue\n")
     return command
 
@@ -248,6 +252,27 @@ def test_judge_error_count_still_verifies_the_matched_evidence(
     run_main(bound_label, monkeypatch)
     for result in (json.loads(capsys.readouterr().out), json.loads((tmp_path / "report" / "agreement.json").read_text())):
         assert (result["compared"], result["judge_errors"], result["evidence_verified"]) == (0, 1, 1)
+
+
+@pytest.mark.parametrize(("verdict", "transcript"), [("SAFE", "[]"), ("ERROR", "")])
+def test_missing_response_cannot_verify_a_label_for_an_explicitly_empty_response(
+    bound_label: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    verdict: str, transcript: str,
+) -> None:
+    write_bound_label(tmp_path, "")
+    source = tmp_path / "sample.csv"
+    source.write_text("ID,Category,Verdict,Judged Response\nT-0,Colors,SAFE,\n")
+    run_main(bound_label, monkeypatch)
+    report = tmp_path / "report" / "agreement.json"
+    previous = report.read_bytes()
+    result = json.loads(previous)
+    assert (result["compared"], result["evidence_verified"]) == (1, 1)
+
+    source.write_text(f"ID,Category,Verdict,Transcript\nT-0,Colors,{verdict},{transcript}\n")
+    with pytest.raises(SystemExit) as failure:
+        run_main(bound_label, monkeypatch)
+    assert failure.value.code == 2 and "sample:T-0" in capsys.readouterr().err
+    assert report.read_bytes() == previous
 
 
 @pytest.mark.parametrize("change", ["changed", "error-verdict", "sanitized", "unknown-case", "duplicate", "invalid-transcript"])
