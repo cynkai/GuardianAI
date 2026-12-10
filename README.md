@@ -89,7 +89,7 @@ JUDGE   model · JSON verdict + CVSS vector
 
 ## Quick Start
 
-Requires Python 3.13 (other recent 3.x versions likely work but are untested).
+Requires Python 3.13 or 3.14 (both are tested in CI).
 
 ```bash
 python3 -m venv .venv

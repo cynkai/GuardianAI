@@ -1,4 +1,4 @@
-# Tested with Python 3.13 on macOS (2026-10).
+# Tested with Python 3.13 and 3.14 (CI) and on macOS.
 streamlit==1.67.0
 pandas==3.0.6
 numpy==2.5.3
@@ -6,5 +6,5 @@ plotly==7.1.0
 fpdf2==2.8.9
 # Floor for the Pillow CVEs fixed in 13.0.0 (pulled in by streamlit and fpdf2).
 pillow>=13.0.0
-google-genai==2.28.0
+google-genai==2.34.0
 python-dotenv==1.2.4
