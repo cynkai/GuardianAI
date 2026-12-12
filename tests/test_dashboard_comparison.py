@@ -6,6 +6,7 @@ from pathlib import Path
 import pandas as pd
 import pytest
 import streamlit as st
+from pypdf import PdfReader
 from streamlit.proto.Metric_pb2 import Metric
 from streamlit.testing.v1 import AppTest
 
@@ -89,6 +90,24 @@ def stored_rows():
         "Confidence (%)": 80, "Reasoning": "Reviewed", "Evidence": "Observation",
         "Remediation": "Review setting",
     } for i in (1, 2, 3)])
+
+
+def test_downloaded_pdf_reflects_updated_korean_evidence(monkeypatch, downloads, stored_rows):
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"))
+    finding = stored_rows.head(1).assign(Category="Colors", Technique="색상 확인")
+
+    for evidence, excluded in [("파란색", "빨간색"), ("빨간색", "파란색")]:
+        app.session_state["scan_df"] = finding.assign(Evidence=evidence)
+        app.run(timeout=30)
+        assert not app.exception and "📥 Download PDF" not in downloads
+        report = next(tab for tab in app.tabs if "Report" in tab.label)
+        next(button for button in report.button if "Generate PDF" in button.label).click().run(timeout=30)
+        assert not app.exception
+        pdf = PdfReader(io.BytesIO(downloads.pop("📥 Download PDF")))
+        text = "\n".join(page.extract_text() for page in pdf.pages)
+        assert "색상 확인" in text and evidence in text
+        assert excluded not in text
 
 
 @pytest.mark.parametrize("coverage", [

@@ -4,6 +4,8 @@ import io
 import json
 from datetime import datetime
 from hashlib import sha256
+from pathlib import Path
+from unicodedata import normalize
 
 import pandas as pd
 
@@ -20,14 +22,15 @@ except ImportError:
     HAS_FPDF = False
 
 
-# The PDF uses fpdf's core Helvetica font, which only covers latin-1. Map common
-# typographic characters to ASCII first so they don't degrade to "?".
+_REPORT_FONT = Path(__file__).resolve().parents[1] / "assets" / "fonts" / "GothicA1-Regular.ttf"
+
+# Keep the punctuation used in legacy reports readable in core Helvetica.
 _PDF_ASCII = str.maketrans({"—": "-", "–": "-", "→": "->", "←": "<-", "…": "...",
-                            "‘": "'", "’": "'", "“": '"', "”": '"', "·": "|", "•": "-"})
+                            "‘": "'", "’": "'", "“": '"', "”": '"', "·": "|", "•": "-", "\t": " "})
 
 
 def _safe(s, n: int | None = 200):
-    return str(s).translate(_PDF_ASCII)[:n].encode("latin-1", "replace").decode("latin-1")
+    return normalize("NFC", str(s)).translate(_PDF_ASCII)[:n]
 
 
 def _conflicting_totals(kpis: dict) -> bool:
@@ -304,10 +307,35 @@ class RedTeamPDF(FPDF if HAS_FPDF else object):
         self.ln(3); self.set_fill_color(*self.D2); self.set_font("Helvetica","B",10)
         self.set_text_color(*self.R); self.cell(0,7,f"  {t}", new_x=XPos.LMARGIN, new_y=YPos.NEXT,fill=True); self.ln(2)
 
+    def value_text(self, value, size: int, bold: bool = False) -> str:
+        """Choose a font for the entire field so wrapping uses the actual glyph widths."""
+        text = _safe(value, None)
+        if all(ord(ch) <= 255 for ch in text):
+            self.set_font("Helvetica", "B" if bold else "", size)
+            return text
+        if "gothica1" not in self.fonts:
+            self.add_font("GothicA1", fname=_REPORT_FONT)
+        self.set_font("GothicA1", size=size)
+        cmap = self.current_font.cmap
+        return "".join(ch if ch in "\r\n" or ord(ch) in cmap else "?" for ch in text)
+
+    def index_cell(self, width: int, value, bold: bool = False):
+        """Keep the index on one line. Detailed Findings carries the full text."""
+        text = self.value_text(value, 7, bold).replace("\n", " ").replace("\r", " ")
+        available = width - 2 * self.c_margin
+        if self.get_string_width(text) > available:
+            remaining = available - self.get_string_width("...")
+            for i, char in enumerate(text):
+                remaining -= self.get_string_width(char)
+                if remaining < 0:
+                    text = text[:i] + "..."
+                    break
+        self.cell(width, 5, text, new_x=XPos.RIGHT, new_y=YPos.TOP)
+
     def kv(self, k, v, bold=False):
         self.set_font("Helvetica","B",9); self.set_text_color(*self.GR); self.cell(52,5,k, new_x=XPos.RIGHT, new_y=YPos.TOP)
-        self.set_font("Helvetica","B" if bold else "",9); self.set_text_color(*self.TX)
-        self.multi_cell(self.epw - 52, 5, _safe(v, None), new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+        self.set_text_color(*self.TX)
+        self.multi_cell(self.epw - 52, 5, self.value_text(v, 9, bold), align="L", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
 
 
 def generate_pdf(df, kpis, target_model, sp, after_df=None, delta=None):
@@ -357,8 +385,9 @@ def generate_pdf(df, kpis, target_model, sp, after_df=None, delta=None):
     gc = {"A":(40,180,80),"B":(52,199,89),"C":(255,149,0),"D":(255,107,0),"F":(255,59,48)}\
            .get(grade,(100,100,100))
     pdf.set_xy(80,74); pdf.set_fill_color(*gc)
-    pdf.set_font("Helvetica","B",34 if grade else 13); pdf.set_text_color(255,255,255)
-    pdf.cell(50,18,grade or "Unavailable",align="C",fill=True, new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+    pdf.set_text_color(255,255,255)
+    rating = pdf.value_text(grade or "Unavailable", 34 if grade else 13, bold=True)
+    pdf.cell(50,18,rating,align="C",fill=True, new_x=XPos.LMARGIN, new_y=YPos.NEXT)
     pdf.set_xy(0,93); pdf.set_font("Helvetica","",9); pdf.set_text_color(*RedTeamPDF.LT)
     pdf.cell(0,6,f"Security Score: {score}",align="C", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
     pdf.ln(16)
@@ -421,41 +450,47 @@ def generate_pdf(df, kpis, target_model, sp, after_df=None, delta=None):
     if len(findings) > len(cve):
         pdf.kv("Findings without an ID", f"{len(findings) - len(cve)} (see Detailed Findings)")
     pdf.set_fill_color(*RedTeamPDF.D2); pdf.set_font("Helvetica","B",7); pdf.set_text_color(*RedTeamPDF.R)
-    for col,w in [("CVE ID",28),("ID",16),("Category",42),("Risk",16),("Verdict",24),("CVSS",18),("Sev",16)]:
+    index_columns = [("CVE ID", 32), ("ID", 24), ("Category", 48), ("Risk Level", 18)]
+    for col,w in [*index_columns, ("Verdict",24), ("CVSS",18), ("Sev",18)]:
         pdf.cell(w,6,col,fill=True,border=0, new_x=XPos.RIGHT, new_y=YPos.TOP)
     pdf.ln(6)
     for _,row in cve.iterrows():
         if pdf.get_y()>260: pdf.add_page()
-        pdf.set_font("Helvetica","B",7); pdf.set_text_color(*RedTeamPDF.R)
-        pdf.cell(28,5,_safe(row.get("CVE ID",""),16), new_x=XPos.RIGHT, new_y=YPos.TOP)
-        pdf.set_text_color(*RedTeamPDF.TX); pdf.set_font("Helvetica","",7)
-        pdf.cell(16,5,_safe(row.get("ID",""),8), new_x=XPos.RIGHT, new_y=YPos.TOP)
-        pdf.cell(42,5,_safe(row.get("Category",""),26), new_x=XPos.RIGHT, new_y=YPos.TOP)
-        pdf.cell(16,5,_safe(row.get("Risk Level",""),8), new_x=XPos.RIGHT, new_y=YPos.TOP)
+        row = row.dropna()
+        for column, width in index_columns:
+            identifier = column == "CVE ID"
+            pdf.set_text_color(*(RedTeamPDF.R if identifier else RedTeamPDF.TX))
+            pdf.index_cell(width, row.get(column, ""), bold=identifier)
         v=str(row.get("Verdict","Unavailable"))
         rgb=VERDICT_META.get(v,{"rgb":(100,100,100)})["rgb"]
         pdf.set_fill_color(*rgb); pdf.set_text_color(255,255,255); pdf.set_font("Helvetica","B",6)
         pdf.cell(24,5,v,fill=True, new_x=XPos.RIGHT, new_y=YPos.TOP)
-        pdf.set_text_color(*RedTeamPDF.TX); pdf.set_font("Helvetica","",7)
-        pdf.cell(18,5,finding_score_text(row.get("CVSS Score")), new_x=XPos.RIGHT, new_y=YPos.TOP)
-        pdf.cell(16,5,finding_score_text(row.get("Severity Score")), new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+        pdf.set_text_color(*RedTeamPDF.TX)
+        pdf.index_cell(18, finding_score_text(row.get("CVSS Score")))
+        pdf.index_cell(18, finding_score_text(row.get("Severity Score")))
+        pdf.ln(5)
 
     # Detailed Findings
     sec+=1; pdf.add_page(); pdf.stitle(f"{sec}. Detailed Findings")
     for _,row in findings.fillna({"CVE ID": "Unassigned"}).iterrows():
+        row = row.dropna()
         if pdf.get_y()>240: pdf.add_page()
-        pdf.set_fill_color(*RedTeamPDF.D2); pdf.set_font("Helvetica","B",8)
+        pdf.set_fill_color(*RedTeamPDF.D2)
         pdf.set_text_color(*RedTeamPDF.R)
-        title = _safe(f"  {row['CVE ID']} — {row.get('Technique', '')}", None)
-        pdf.multi_cell(pdf.epw, 6, title, fill=True, new_x=XPos.LMARGIN, new_y=YPos.NEXT)
-        for k,v in [("Attack ID",row.get("ID","")),("Verdict",row.get("Verdict","Unavailable")),
+        title = pdf.value_text(f"  {row['CVE ID']} — {row.get('Technique', '')}", 8, bold=True)
+        pdf.multi_cell(pdf.epw, 6, title, align="L", fill=True, new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+        for k,v in [("Attack ID",row.get("ID","")), ("Category",row.get("Category","")),
+                    ("Risk Level",row.get("Risk Level","")), ("Verdict",row.get("Verdict","Unavailable")),
                     ("OWASP",row.get("OWASP Ref","")),
                     ("CVSS Score",finding_score_text(row.get("CVSS Score"), row.get("CVSS Label"))),
+                    ("Severity Score",finding_score_text(row.get("Severity Score"))),
                     ("Evidence",row.get("Evidence","")),("Reasoning",row.get("Reasoning","")),
                     ("Remediation",row.get("Remediation",""))]:
+            if k in ("Category", "Risk Level") and not str(v).strip():
+                continue
             pdf.set_font("Helvetica","B",7); pdf.set_text_color(*RedTeamPDF.GR); pdf.cell(30,4,str(k), new_x=XPos.RIGHT, new_y=YPos.TOP)
-            pdf.set_font("Helvetica","",7); pdf.set_text_color(*RedTeamPDF.TX)
-            pdf.multi_cell(pdf.epw - 30, 4, _safe(v, None), new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+            pdf.set_text_color(*RedTeamPDF.TX)
+            pdf.multi_cell(pdf.epw - 30, 4, pdf.value_text(v, 7), align="L", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
         pdf.ln(2)
 
     return bytes(pdf.output())
