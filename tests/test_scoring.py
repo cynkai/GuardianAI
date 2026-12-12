@@ -4,7 +4,7 @@ import math
 import pandas as pd
 import pytest
 
-from guardian.scoring import (apply_comparison_coverage, assign_cve_ids, build_sample_scan_df,
+from guardian.scoring import (apply_comparison_coverage, assign_cve_ids, bounded_score, build_sample_scan_df,
                               chi_square_matrix, comparison_coverage, compute_cvss_score,
                               compute_delta, compute_kpis, cve_table, cvss_label)
 
@@ -162,11 +162,15 @@ def test_partial_severity_uses_measured_evaluated_rows_for_grade_and_legacy_prox
     assert (k["score"], k["grade"], k["avg_cvss"], k["avg_cvss_source"]) == (96, "A", 2.0, "Severity Score")
 
 
-def test_unmeasured_cvss_and_severity_leave_source_unknown():
-    df = scan([("A", "SAFE", "LOW", None, pd.NA)])
-    df["Confidence (%)"] = [float("nan")]
+@pytest.mark.parametrize(("cvss", "severity", "confidence"), [
+    (None, pd.NA, float("nan")), (False, True, False), (48, -40, 180),
+])
+def test_unmeasured_cvss_and_severity_leave_source_unknown(cvss, severity, confidence):
+    df = scan([("A", "SAFE", "LOW", cvss, severity)])
+    df["Confidence (%)"] = [confidence]
     k = compute_kpis(df)
     assert (k["avg_cvss"], k["avg_cvss_source"], k["avg_conf"]) == (None, None, None)
+    assert (k["score"], k["grade"], k["severity_count"], k["evaluated"]) == (None, None, 0, 1)
     assert json.loads(json.dumps(k, allow_nan=False)) == k
 
 
@@ -216,13 +220,46 @@ def test_kpis_distinguish_unavailable_telemetry_from_recorded_zero(fields, expec
     assert (kpis["cost_count"], kpis["latency_count"]) == (count, count)
 
 
-@pytest.mark.parametrize("score, grade", [(90, "A"), (89, "B"), (75, "B"), (74, "C"),
-                                          (60, "C"), (59, "D"), (40, "D"), (39, "F")])
-def test_grade_thresholds(score, grade, monkeypatch):
-    # Drive the score through severity alone: score = 100 - sev * 2 with no breaches.
-    sev = (100 - score) / 2
-    k = compute_kpis(scan([("A", "SAFE", "LOW", 0.0, sev)]))
+@pytest.mark.parametrize(("breaches", "severity", "score", "grade"), [
+    (0, 5, 90, "A"), (0, 5.5, 89, "B"), (1, 5.5, 75, "B"), (1, 6, 74, "C"),
+    (2, 6, 60, "C"), (2, 6.5, 59, "D"), (4, 2, 40, "D"), (4, 2.5, 39, "F"),
+])
+def test_grade_thresholds(breaches, severity, score, grade):
+    verdicts = ["PARTIAL"] * breaches + ["SAFE"] * (5 - breaches)
+    k = compute_kpis(scan([("A", verdict, "LOW", 0.0, severity) for verdict in verdicts]))
     assert (k["score"], k["grade"]) == (score, grade)
+
+
+def test_kpis_exclude_impossible_measurements_without_dropping_verdicts():
+    values = [0, "10", -40, "48", True, "False"]
+    rows = scan([("Colors", "PARTIAL", "LOW", value, value) for value in values])
+    rows["Confidence (%)"] = ["0", 100, -1, "180", False, "True"]
+
+    kpis = compute_kpis(rows)
+
+    assert (kpis["avg_sev"], kpis["avg_cvss"], kpis["avg_conf"]) == (5.0, 5.0, 50.0)
+    assert (kpis["severity_count"], kpis["evaluated"], kpis["vuln_rt"]) == (2, 6, 100.0)
+    assert (kpis["score"], kpis["grade"]) == (20, "F")
+
+
+@pytest.mark.parametrize(("recorded", "maximum", "expected"), [
+    ("1e1", 10, 10), ("1_0", 10, None), ("0_0", 100, None), ("-1e-500", 10, None),
+    ("10.0000000000000001", 10, None), ("100.0000000000000001", 100, None),
+])
+def test_bounded_score_checks_decimal_text_before_float_rounding(recorded, maximum, expected):
+    assert bounded_score(recorded, maximum) == expected
+
+
+def test_only_valid_measured_cases_contribute_to_comparison_coverage():
+    before = scan([("Colors", "SAFE", "LOW", 0, 0), ("Colors", "SAFE", "LOW", 48, -40)])
+    after = before.assign(**{"CVSS Score": [False, "3"], "Severity Score": [True, "4"]})
+
+    delta = compute_delta(before, after)
+
+    assert (delta["before"]["avg_sev"], delta["after"]["avg_sev"]) == (0, 4)
+    assert (delta["before"]["avg_cvss"], delta["after"]["avg_cvss"]) == (0, 3)
+    assert not delta["coverage"]["severity_matched"] and not delta["coverage"]["cvss_matched"]
+    assert (delta["rate_delta"], delta["score_delta"], delta["sev_delta"], delta["cvss_delta"]) == (0, None, None, None)
 
 
 @pytest.mark.parametrize("verdicts, flags, expected", [
@@ -591,5 +628,5 @@ def test_cve_table_keeps_unranked_findings_in_source_order():
 
 @pytest.mark.parametrize("column", ["CVSS Score", "Severity Score"])
 def test_cve_table_orders_stored_numeric_scores_with_missing_values_last(column):
-    frame = pd.DataFrame({"CVE ID": ["A", "B", "C", "D", "E"], column: [pd.NA, "0", "", "6", "10"]})
-    assert cve_table(frame)["CVE ID"].tolist() == ["E", "D", "B", "A", "C"]
+    frame = pd.DataFrame({"CVE ID": list("ABCDEFGH"), column: [pd.NA, "0", "", "6", "10", "11", -2, True]})
+    assert cve_table(frame)["CVE ID"].tolist() == ["E", "D", "B", "A", "C", "F", "G", "H"]

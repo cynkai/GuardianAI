@@ -93,6 +93,12 @@ def test_pdf_keeps_recorded_findings_for_legacy_rows_without_verdicts(pdf_cells)
     ({"CVSS Score": pd.NA, "CVSS Label": "HIGH", "Severity Score": pd.NA},
      "Unavailable", "Unavailable", "Unavailable"),
     ({"CVSS Score": " ", "CVSS Label": ""}, "Unavailable", "Unavailable", "Unavailable"),
+    ({"CVSS Score": 10.1, "CVSS Label": "HIGH", "Severity Score": False},
+     "Unavailable", "Unavailable", "Unavailable"),
+    ({"CVSS Score": True, "CVSS Label": "LOW", "Severity Score": "-0.1"},
+     "Unavailable", "Unavailable", "Unavailable"),
+    ({"CVSS Score": "10.0", "CVSS Label": "CRITICAL", "Severity Score": "10"},
+     "10.0", "10", "10.0 (CRITICAL)"),
     ({"CVSS Score": 4.2, "CVSS Label": pd.NA}, "4.2", "Unavailable", "4.2"),
     ({"CVSS Score": 0.0, "CVSS Label": "NONE", "Severity Score": 0},
      "0.0", "0", "0.0 (NONE)"),
@@ -113,6 +119,8 @@ def test_pdf_finding_scores_in_index_and_detail(pdf_cells, fields, cvss, severit
     ({"avg_cvss": 6.0, "avg_cvss_source": "Severity Score", "avg_sev": 6.0}, "Unavailable"),
     ({"avg_cvss": 0.0}, "0.0"),
     ({"avg_cvss": float("nan")}, "Unavailable"),
+    ({"avg_cvss": "10.01", "avg_cvss_source": "CVSS Score"}, "Unavailable"),
+    ({"avg_cvss": False, "avg_cvss_source": "CVSS Score"}, "Unavailable"),
 ])
 def test_pdf_cover_reports_only_cvss_averages(pdf_cells, kpis, expected):
     generate_pdf(pd.DataFrame(), kpis, "offline-model", "")
@@ -159,6 +167,59 @@ def test_cached_grade_requires_severity_on_evaluated_followup_rows(missing_colum
     assert comparison["score_delta"] is comparison["sev_delta"] is None
     assert comparison["rate_delta"] == 0.0
     assert delta["after"]["score"] == 60
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("avg_sev", -0.25), ("avg_sev", True), ("score", 101), ("score", False), ("score", 75.5),
+    ("score", "99.9999999999999999"), ("score", "6e-500"),
+])
+def test_invalid_historical_grade_inputs_are_withheld_in_pdf_and_comparison(pdf_cells, field, value):
+    baseline = {"n": 1, "score": 75, "grade": "B", "avg_sev": 2.0, "vuln_rt": 20.0,
+                "avg_cvss": 10.0, "avg_cvss_source": "CVSS Score"}
+    followup = {**baseline, field: value, "vuln_rt": 0.0, "avg_cvss": 0.0}
+    cached = {"before": baseline, "after": followup, "score_delta": 3, "sev_delta": 2,
+              "cvss_delta": -10.0, "rate_delta": -20.0}
+
+    result = report.report_delta(cached, baseline)
+    assert result["after"]["score"] is result["after"]["grade"] is result["score_delta"] is None
+    assert result["sev_delta"] == (None if field == "avg_sev" else 0.0)
+    assert result["rate_delta"] == -20.0 and result["cvss_delta"] == -10.0
+    assert followup[field] == value and cached["score_delta"] == 3
+
+    generate_pdf(pd.DataFrame(), followup, "offline", "", delta=cached)
+    texts = [text for text, _ in pdf_cells]
+    assert "Security Score: Unavailable" in texts
+    assert texts[texts.index("Score") + 1] == "Unavailable"
+    assert texts[texts.index("75 -> Unavailable") + 1] == "Unavailable"
+    assert texts[texts.index("Avg Severity") + 1] == ("Unavailable" if field == "avg_sev" else "2.0/10")
+    assert "-20.0 percentage points (improved)" in texts
+
+
+@pytest.mark.parametrize("invalid", [-1, True])
+def test_invalid_historical_cvss_does_not_support_a_recorded_change(invalid):
+    baseline = {"score": 100, "avg_sev": 0, "avg_cvss": 10.0,
+                "avg_cvss_source": "CVSS Score", "vuln_rt": 0}
+    followup = {**baseline, "avg_cvss": invalid, "score": 0, "avg_sev": 10, "vuln_rt": 100}
+    cached = {"before": baseline, "after": followup, "score_delta": True, "sev_delta": 999,
+              "cvss_delta": 2, "rate_delta": -999}
+
+    result = report.report_delta(cached, baseline)
+    assert result["after"]["avg_cvss"] is result["after"]["avg_cvss_source"] is result["cvss_delta"] is None
+    assert (result["score_delta"], result["sev_delta"], result["rate_delta"]) == (-100, 10, 100)
+    assert isinstance(result["score_delta"], int)
+
+
+@pytest.mark.parametrize("invalid", [True, 100.1])
+def test_pdf_withholds_a_stale_grade_and_comparison_with_an_invalid_breach_rate(pdf_cells, invalid):
+    baseline = {"score": 100, "grade": "A", "avg_sev": 0, "vuln_rt": invalid}
+    after = {**baseline, "vuln_rt": 0}
+    delta = {"before": baseline, "after": after, "score_delta": 0, "rate_delta": -1.0}
+    generate_pdf(pd.DataFrame(), baseline, "offline", "", delta=delta)
+
+    texts = [text for text, _ in pdf_cells]
+    assert texts[texts.index("Breach Rate") + 1] == "Unavailable"
+    assert texts[texts.index("Score") + 1] == "Unavailable"
+    assert "A" not in texts and not any("Hardening Delta" in text for text in texts)
 
 
 def test_pdf_shows_measured_rate_and_severity_coverage_without_a_grade(pdf_cells):
