@@ -262,14 +262,15 @@ def cve_table(df: pd.DataFrame) -> pd.DataFrame:
 
 class ComparisonCoverage(TypedDict):
     status: Literal["matched", "different", "unverified"]
-    before: int
-    after: int
+    before: int | None
+    after: int | None
     shared: int | None
     severity_matched: bool
     cvss_matched: bool
 
 
-def _case_ids(rows: pd.DataFrame) -> set[object] | None:
+def evaluated_case_ids(rows: pd.DataFrame) -> set[object] | None:
+    """Return a unique ID per evaluated row when their identities can be verified."""
     if "ID" not in rows or "Verdict" not in rows:
         return None
     ids = rows["ID"]
@@ -299,7 +300,7 @@ def comparison_coverage(before_df: pd.DataFrame, after_df: pd.DataFrame) -> Comp
         "status": "unverified", "before": len(before), "after": len(after), "shared": None,
         "severity_matched": False, "cvss_matched": False,
     }
-    before_ids, after_ids = _case_ids(before), _case_ids(after)
+    before_ids, after_ids = evaluated_case_ids(before), evaluated_case_ids(after)
     if before_ids is None or after_ids is None:
         return coverage
     coverage["shared"] = len(before_ids & after_ids)

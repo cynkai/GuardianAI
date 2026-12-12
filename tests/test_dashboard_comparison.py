@@ -91,6 +91,42 @@ def stored_rows():
     } for i in (1, 2, 3)])
 
 
+@pytest.mark.parametrize("coverage", [
+    {"status": "matched"},
+    {"status": "matched", "before": 1, "after": 1, "shared": 0,
+     "severity_matched": True, "cvss_matched": True},
+])
+def test_incomplete_archived_coverage_keeps_endpoints_and_exports(monkeypatch, downloads, stored_rows, coverage):
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    before = stored_rows.iloc[:1].assign(**{"CVSS Score": 4})
+    after = before.assign(Verdict="SAFE", **{"Severity Score": 0, "CVSS Score": 0})
+    saved = {**compute_delta(before, after), "coverage": coverage.copy()}
+    app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"))
+    app.session_state["scan_df"] = before
+    app.session_state["delta"] = saved
+    app.run(timeout=30)
+
+    assert not app.exception
+    tab = next(tab for tab in app.tabs if "Hardener" in tab.label)
+    metrics = {metric.label: metric.proto for metric in tab.metric}
+    assert metrics["Score"].body == "100" and metrics["Breach Rate"].body == "0.0%"
+    assert all(metrics[key].delta == "" for key in ("Score", "Breach Rate", "Severity"))
+    report = next(tab for tab in app.tabs if "Report" in tab.label)
+    for section in (tab, report):
+        assert any("verif" in caption.value.lower() for caption in section.caption)
+
+    delta = json.loads(downloads["📥 JSON"], parse_constant=pytest.fail)["delta"]
+    assert (delta["before"]["score"], delta["after"]["score"]) == (22, 100)
+    assert delta["coverage"] == {"status": "unverified", "before": 1, "after": 1, "shared": None,
+                                 "severity_matched": False, "cvss_matched": False}
+    assert all(delta[key] is None for key in ("score_delta", "rate_delta", "sev_delta", "cvss_delta"))
+    assert b"example-1" in downloads["📥 CSV"]
+    next(button for button in report.button if "Generate PDF" in button.label).click().run()
+    assert not app.exception and downloads["📥 Download PDF"].startswith(b"%PDF-")
+    assert app.session_state["delta"]["coverage"] == coverage
+    assert app.session_state["delta"]["score_delta"] == 78
+
+
 @pytest.mark.parametrize("verdicts", [
     ["PENDING", " ", None],
     ["SAFE", "ERROR", "PENDING", None],

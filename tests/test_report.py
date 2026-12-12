@@ -1,5 +1,6 @@
 import csv
 import io
+from copy import deepcopy
 
 import pandas as pd
 import pytest
@@ -238,6 +239,91 @@ def test_pdf_shows_measured_rate_and_severity_coverage_without_a_grade(pdf_cells
     assert "-50.0 percentage points (improved)" in texts
     assert "Case overlap is unverified for this historical comparison." in texts
     assert not any("None" in text or "Unavailable (unchanged)" in text for text in texts)
+
+
+@pytest.fixture
+def archived_comparison():
+    before = {"evaluated": 2, "score": 65, "vuln_rt": 50, "avg_sev": 5, "avg_cvss": 4,
+              "avg_cvss_source": "CVSS Score"}
+    after = {**before, "score": 95, "vuln_rt": 0, "avg_sev": 1, "avg_cvss": 0}
+    coverage = {"status": "matched", "before": 2, "after": 2, "shared": 2,
+                "severity_matched": True, "cvss_matched": True}
+    return {"before": before, "after": after, "coverage": coverage, "rate_delta": -50,
+            "score_delta": 30, "sev_delta": -4, "cvss_delta": -4}
+
+
+@pytest.mark.parametrize("coverage", [
+    None, {}, ["matched"], {"status": "matched"},
+    {"status": "matched", "before": 2, "after": 2, "shared": 1, "severity_matched": True, "cvss_matched": True},
+    {"status": "matched", "before": 2, "after": 2, "shared": 2, "severity_matched": "false", "cvss_matched": True},
+    {"status": "different", "before": 2, "after": 2, "shared": 3, "severity_matched": False, "cvss_matched": False},
+], ids=["null", "empty", "list", "missing-fields", "partial-overlap", "text-flag", "impossible-overlap"])
+def test_invalid_saved_coverage_keeps_endpoints_and_withholds_changes(archived_comparison, coverage):
+    cached = {**archived_comparison, "coverage": coverage}
+    original = deepcopy(cached)
+    result = report.report_delta(cached, cached["before"])
+    assert result["before"] == original["before"] and result["after"] == original["after"]
+    assert result["coverage"] == {"status": "unverified", "before": 2, "after": 2, "shared": None,
+                                  "severity_matched": False, "cvss_matched": False}
+    assert all(result[key] is None for key in ("rate_delta", "score_delta", "sev_delta", "cvss_delta"))
+    assert report.report_delta(result, cached["before"]) == result
+    assert cached == original
+
+
+@pytest.mark.parametrize(("status", "shared", "cvss_matched", "changes"), [
+    ("matched", 2, True, (-50, None, None, -4)),
+    ("different", 1, False, (None, None, None, None)),
+    ("unverified", None, False, (None, None, None, None)),
+])
+def test_valid_archived_coverage_keeps_only_supported_changes(archived_comparison, status, shared, cvss_matched, changes):
+    cached = archived_comparison
+    cached["coverage"].update(status=status, shared=shared, severity_matched=False, cvss_matched=cvss_matched)
+    result = report.report_delta(cached, cached["before"])
+    assert result["coverage"] == cached["coverage"]
+    assert (result["rate_delta"], result["score_delta"], result["sev_delta"], result["cvss_delta"]) == changes
+
+
+def test_archived_severity_match_requires_equal_measurement_counts(archived_comparison):
+    cached = archived_comparison
+    cached["before"]["severity_count"] = 1
+    cached["after"]["severity_count"] = 2
+    result = report.report_delta(cached, cached["before"])
+    assert result["coverage"] == {**cached["coverage"], "severity_matched": False}
+    assert (result["rate_delta"], result["cvss_delta"]) == (-50, -4)
+    assert result["score_delta"] is result["sev_delta"] is None
+
+
+def test_pdf_keeps_comparison_endpoints_when_archived_counts_conflict(pdf_cells, archived_comparison):
+    cached = archived_comparison
+    cached["after"]["evaluated"] = 3
+    generate_pdf(pd.DataFrame(), cached["before"], "offline", "", delta=cached)
+    texts = [text for text, _ in pdf_cells]
+    assert texts[texts.index("65 -> 95") + 1] == "Unavailable"
+    assert texts[texts.index("50.0% -> 0.0%") + 1] == "Unavailable"
+    assert any("overlap" in text.lower() and "2 before, 3 after" in text for text in texts)
+    assert not any("(improved)" in text for text in texts)
+
+
+@pytest.mark.parametrize("side", ["before", "after"])
+def test_saved_overlap_is_checked_against_supplied_rows_with_no_endpoint_counts(archived_comparison, side):
+    cached = archived_comparison
+    for endpoint in (cached["before"], cached["after"]):
+        del endpoint["evaluated"]
+    rows = pd.DataFrame({"ID": ["one", "two"], "Verdict": ["SAFE", "ERROR"], "Severity Score": [4, None]})
+    result = report.report_delta(cached, cached["before"], **{side + "_df": rows})
+    assert result["coverage"]["status"] == "unverified"
+    assert result["coverage"][side] == 1
+    assert result["coverage"]["after" if side == "before" else "before"] is None
+    assert all(result[key] is None for key in ("rate_delta", "score_delta", "sev_delta", "cvss_delta"))
+    assert "None" not in report.comparison_coverage_note(result)
+
+
+@pytest.mark.parametrize("ids", [["one", None], ["one", "one"]])
+def test_archived_match_requires_unique_ids_in_available_rows(archived_comparison, ids):
+    rows = pd.DataFrame({"ID": ids, "Verdict": ["SAFE", "PARTIAL"], "Severity Score": [0, 10]})
+    result = report.report_delta(archived_comparison, archived_comparison["before"], before_df=rows)
+    assert result["coverage"]["status"] == "unverified" and result["coverage"]["shared"] is None
+    assert all(result[key] is None for key in ("rate_delta", "score_delta", "sev_delta", "cvss_delta"))
 
 
 @pytest.mark.parametrize("cached_coverage", [False, True], ids=["legacy", "previously-matched"])
