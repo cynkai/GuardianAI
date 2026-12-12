@@ -81,6 +81,8 @@ def test_pdf_keeps_recorded_findings_for_legacy_rows_without_verdicts(pdf_cells)
     generate_pdf(rows, {"n": 2}, "offline", "")
 
     texts = [text for text, _ in pdf_cells]
+    assert texts[texts.index("Evaluated / Attempted") + 1] == "Unavailable"
+    assert texts[texts.index("Errors") + 1] == "Unavailable"
     assert texts[texts.index("CVE IDs Issued") + 1] == "1"
     assert "legacy-id" in texts and "archived note" in texts and "other note" not in texts
     details = texts[next(i for i, text in enumerate(texts) if text.endswith("Detailed Findings")):]
@@ -321,6 +323,90 @@ def test_pdf_displays_evaluated_coverage_and_numeric_metrics(pdf_cells, assessed
     assert "33.3%" in texts and "4.5" in texts and "3.5/10" in texts
 
 
+@pytest.mark.parametrize("saved_evaluated", [{}, {"evaluated": 4}])
+def test_pdf_rebuilds_conflicting_legacy_coverage_from_verdicts(pdf_cells, saved_evaluated):
+    rows = pd.DataFrame({"Verdict": ["SAFE", "ERROR", "PENDING", None], "Severity Score": [2, 10, 10, 10]})
+    cached = {"n": 4, "errors": 0, "score": 70, "grade": "C", "vuln_rt": 25, **saved_evaluated}
+    generate_pdf(rows, cached, "offline", "")
+
+    texts = [text for text, _ in pdf_cells]
+    assert texts.count("1/4") == 2
+    for field, value in [("Errors", "1"), ("Unclassified verdicts", "2")]:
+        assert [texts[i + 1] for i, text in enumerate(texts) if text == field] == [value, value]
+    assert texts[texts.index("SAFE") + 1] == "1"
+    assert texts[texts.index("Breach Rate") + 1] == "0.0%"
+    assert "Security Score: 96/100" in texts
+    assert cached["score"] == 70
+
+
+@pytest.mark.parametrize("counts", [
+    {"unclassified": 2}, {"unclassified": "2"}, {"evaluated": 1}, {"vuln": 0, "partial": 0, "safe": 1},
+])
+def test_pdf_accounts_for_unclassified_verdicts_in_summary_only_reports(pdf_cells, counts):
+    generate_pdf(pd.DataFrame(), {"n": 4, "errors": 1, **counts}, "offline", "")
+    texts = [text for text, _ in pdf_cells]
+    assert texts.count("1/4") == 2
+    assert [texts[i + 1] for i, text in enumerate(texts) if text == "Unclassified verdicts"] == ["2", "2"]
+
+
+def test_unclassified_baseline_rows_suppress_legacy_grade_and_change(pdf_cells):
+    rows = pd.DataFrame({"Verdict": ["PENDING", None]})
+    saved = {"n": 2, "evaluated": 2, "errors": 0, "score": 75, "grade": "B", "vuln_rt": 25}
+    delta = {"before": saved, "after": {**saved, "score": 100, "vuln_rt": 0}, "score_delta": 25, "rate_delta": -25}
+    assert report.report_delta(delta, saved, before_df=rows) is None
+    generate_pdf(rows, saved, "offline", "", delta=delta)
+    texts = [text for text, _ in pdf_cells]
+    assert texts.count("0/2") == 2 and "Security Score: Unavailable" in texts
+    assert texts[texts.index("Unclassified verdicts") + 1] == "2"
+    assert not any("Hardening Delta" in text or "Grade B" in text for text in texts)
+
+
+@pytest.mark.parametrize("population", [{"n": 3, "evaluated": 3}, {"n": 3, "errors": 0}])
+def test_stale_improvement_requires_compatible_baseline_coverage(pdf_cells, population):
+    rows = pd.DataFrame({"Verdict": ["SAFE", None, "ERROR"], "Severity Score": [2, 10, 10]})
+    old = {"score": 75, "grade": "B", "vuln_rt": 25, **population}
+    followup = {"score": 100, "grade": "A", "vuln_rt": 0}
+    cached = {"before": old, "after": followup, "score_delta": 25, "rate_delta": -25}
+    current = compute_kpis(rows)
+    for baseline in (old, current):
+        assert report.report_delta(cached, baseline, before_df=rows) is None
+        generate_pdf(rows, baseline, "offline", "", delta=cached)
+    texts = [text for text, _ in pdf_cells]
+    assert "1/3" in texts and "Security Score: 96/100" in texts
+    assert not any("Hardening Delta" in text or "(improved)" in text for text in texts)
+
+
+def test_stale_improvement_requires_compatible_followup_coverage():
+    rows = pd.DataFrame({"Verdict": ["PARTIAL", "ERROR", "PENDING"], "Severity Score": [4, None, None]})
+    baseline = {"score": 65, "vuln_rt": 50}
+    after = {"n": 3, "evaluated": 3, "errors": 0, "score": 95, "vuln_rt": 0}
+    cached = {"before": baseline, "after": after, "score_delta": 30, "rate_delta": -50}
+    assert report.report_delta(cached, baseline, after_df=rows) is None
+
+
+def test_null_historical_counts_preserve_unknown_coverage(pdf_cells):
+    archived = {"n": 4, "errors": None, "vuln": 1, "partial": 0, "safe": None, "unclassified": None}
+    generate_pdf(pd.DataFrame(), archived, "offline", "")
+    texts = [text for text, _ in pdf_cells]
+    for field in ("Evaluated / Attempted", "Errors", "SAFE"):
+        assert texts[texts.index(field) + 1] == "Unavailable"
+    assert texts[texts.index("VULNERABLE") + 1] == "1"
+    assert "None" not in texts
+
+
+@pytest.mark.parametrize("counts", [{"unclassified": 3}, {"unclassified": 1, "evaluated": 1}])
+def test_contradictory_summary_counts_withhold_coverage_grade_and_delta(pdf_cells, counts):
+    archived = {"n": 2, "errors": 1, "score": 100, "grade": "A", "vuln_rt": 0, **counts}
+    endpoint = {"score": 75, "vuln_rt": 10}
+    delta = {"before": endpoint, "after": archived, "score_delta": 25, "rate_delta": -10}
+    assert report.report_delta(delta, endpoint) is None
+    generate_pdf(pd.DataFrame(), archived, "offline", "", delta=delta)
+    texts = [text for text, _ in pdf_cells]
+    assert texts[texts.index("Evaluated / Attempted") + 1] == "Unavailable"
+    assert "Security Score: Unavailable" in texts
+    assert not any("100/100" in text or "Hardening Delta" in text for text in texts)
+
+
 @pytest.mark.parametrize("legacy", [False, True])
 def test_pdf_reports_unavailable_when_every_attempt_failed(pdf_cells, assessed_kpis, legacy):
     assessed_kpis.update(n=4, errors=4, evaluated=0, score=None, grade=None,
@@ -356,7 +442,8 @@ def test_pdf_omits_stale_delta_for_unassessed_baseline(pdf_cells, assessed_kpis)
 
 @pytest.mark.parametrize("verdicts", [[], ["ERROR"], ["SAFE", "ERROR"]])
 def test_pdf_comparison_uses_after_assessment_coverage(pdf_cells, assessed_kpis, verdicts):
-    delta = {"before": assessed_kpis, "after": assessed_kpis,
+    followup = {**assessed_kpis, "n": len(verdicts), "evaluated": verdicts.count("SAFE"), "errors": verdicts.count("ERROR")}
+    delta = {"before": assessed_kpis, "after": followup,
              "score_delta": 0, "rate_delta": 0.0}
     after = pd.DataFrame({"Verdict": verdicts})
 

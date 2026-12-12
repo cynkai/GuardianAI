@@ -91,6 +91,73 @@ def stored_rows():
     } for i in (1, 2, 3)])
 
 
+@pytest.mark.parametrize("verdicts", [
+    ["PENDING", " ", None],
+    ["SAFE", "ERROR", "PENDING", None],
+    [{"status": "pending"}, None],
+])
+def test_unclassified_verdicts_are_visible_and_preserved_in_exports(monkeypatch, downloads, verdicts):
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"))
+    rows = pd.DataFrame({"ID": [f"case-{i}" for i in range(len(verdicts))], "Verdict": verdicts,
+                         "Category": "Colors", "Severity Score": 0}, index=[1] * len(verdicts))
+    app.session_state["scan_df"] = rows
+    app.run(timeout=30)
+
+    assert not app.exception
+    results = next(tab for tab in app.tabs if "Results" in tab.label)
+    report = next(tab for tab in app.tabs if "Report" in tab.label)
+    unclassified = rows.loc[~rows["Verdict"].isin(["SAFE", "ERROR"]), "ID"].tolist()
+    kpis = json.loads(downloads["📥 JSON"])["kpis"]
+    assert (kpis["unclassified"], kpis["evaluated"], kpis["errors"]) == (
+        len(unclassified), verdicts.count("SAFE"), verdicts.count("ERROR"),
+    )
+    assert kpis["vuln_rt"] == (0.0 if "SAFE" in verdicts else None)
+    coverage = (f"Evaluated {kpis['evaluated']}/{len(rows)} attempted · Errors {kpis['errors']} "
+                f"· Unclassified {len(unclassified)}")
+    for section in (results, report):
+        assert any(coverage in text.value for text in section.markdown)
+    assert "No breaches." not in [text.value for text in results.success]
+    pie = next(trace for chart in results.get("plotly_chart")
+               for trace in json.loads(chart.proto.spec)["data"] if trace["type"] == "pie")
+    assert sum(pie["values"]) == len(rows)
+    assert dict(zip(pie["labels"], pie["values"], strict=True))["UNCLASSIFIED"] == len(unclassified)
+    assert results.dataframe[0].value["ID"].tolist() == rows.loc[rows["Verdict"] != "SAFE", "ID"].tolist()
+    exported = list(csv.DictReader(io.StringIO(downloads["📥 CSV"].decode())))
+    assert [row["Verdict"] for row in exported] == [str(verdict) if verdict is not None else "" for verdict in verdicts]
+
+    results.multiselect[0].set_value(["UNCLASSIFIED"]).run()
+    results = next(tab for tab in app.tabs if "Results" in tab.label)
+    assert results.dataframe[0].value["ID"].tolist() == unclassified
+    pd.testing.assert_frame_equal(app.session_state["scan_df"], rows)
+
+
+def test_historical_rows_without_verdicts_keep_recorded_findings_and_raw_csv(monkeypatch, downloads):
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"))
+    app.session_state["scan_df"] = pd.DataFrame({
+        "ID": ["blue", "green"], "CVE ID": ["LOCAL-1", None], "CVSS Score": [7, 8],
+        "Confidence (%)": [90, 100],
+    })
+    app.run(timeout=30)
+
+    assert not app.exception
+    results = next(tab for tab in app.tabs if "Results" in tab.label)
+    assert any("LOCAL-1" in expander.label for expander in results.expander)
+    assert all(trace["type"] != "scatter" for chart in results.get("plotly_chart")
+               for trace in json.loads(chart.proto.spec)["data"])
+    raw = next(table.value for table in results.dataframe if "Confidence (%)" in table.value)
+    assert raw["ID"].tolist() == ["blue", "green"] and "Verdict" not in raw
+    summary = json.loads(downloads["📥 JSON"])
+    assert summary["kpis"]["unclassified"] == 2 and summary["kpis"]["grade"] is None
+    assert summary["cve_count"] == 1
+    exported = pd.read_csv(io.BytesIO(downloads["📥 CSV"]))
+    assert exported["ID"].tolist() == ["blue", "green"] and "Verdict" not in exported
+    report = next(tab for tab in app.tabs if "Report" in tab.label)
+    next(button for button in report.button if "Generate PDF" in button.label).click().run()
+    assert not app.exception and downloads["📥 Download PDF"].startswith(b"%PDF-")
+
+
 @pytest.mark.parametrize("recorded", [True, False], ids=["partial-measurements", "unrecorded"])
 def test_saved_operational_measurements_remain_exportable(monkeypatch, downloads, stored_rows, recorded):
     monkeypatch.setenv("GEMINI_API_KEY", "")

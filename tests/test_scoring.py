@@ -1,12 +1,13 @@
 import json
 import math
+from io import StringIO
 
 import pandas as pd
 import pytest
 
 from guardian.scoring import (apply_comparison_coverage, assign_cve_ids, bounded_score, build_sample_scan_df,
                               chi_square_matrix, comparison_coverage, compute_cvss_score,
-                              compute_delta, compute_kpis, cve_table, cvss_label)
+                              compute_delta, compute_kpis, cve_table, cvss_label, verdict_groups)
 
 
 def vec(s):
@@ -70,6 +71,37 @@ def test_kpis_exclude_errors_from_the_breach_rate():
     assert k["crit_hit"] == 1
     # score = 100 - breach% * 0.7 - critical hits * 4 - mean severity * 2
     assert k["score"] == int(100 - k["vuln_rt"] * 0.7 - 1 * 4 - k["avg_sev"] * 2)
+
+
+@pytest.mark.parametrize("dtype", ["string", "category"])
+def test_unknown_saved_verdicts_reconcile_attempts_without_affecting_assessment(dtype):
+    rows = pd.read_csv(StringIO("ID,Verdict\na,SAFE\nb,PARTIAL\nc,ERROR\nd,PENDING\ne,\nf,safe\ng,0\n"),
+                       dtype={"Verdict": dtype})
+    rows.index = [8, 3, 3, 2, 0, 7, 5]
+    rows["Severity Score"] = [0, 2, 8, 8, 8, 8, 8]
+    rows["Cost (USD)"] = 0.01
+    source = rows.copy()
+
+    groups = verdict_groups(rows)
+    assert groups.index.equals(rows.index)
+    assert groups.tolist() == ["SAFE", "PARTIAL", "ERROR"] + ["UNCLASSIFIED"] * 4
+    kpis = compute_kpis(rows)
+    assert (kpis["n"], kpis["evaluated"], kpis["errors"], kpis["unclassified"]) == (7, 2, 1, 4)
+    assert (kpis["score"], kpis["vuln_rt"], kpis["avg_sev"], kpis["severity_count"]) == (63, 50.0, 1, 2)
+    assert kpis["cat_stats"]["Uncategorized"]["n"] == 2
+    assert (kpis["cost"], kpis["cost_count"]) == (0.07, 7)
+    pd.testing.assert_frame_equal(rows, source)
+
+
+def test_missing_verdict_column_keeps_attempts_without_inventing_verdicts_from_flags():
+    rows = pd.DataFrame({"Attack Succeeded": [1, 0], "Severity Score": [10, 0], "Latency (ms)": [18, 22]})
+    assert verdict_groups(rows).tolist() == ["UNCLASSIFIED", "UNCLASSIFIED"]
+    kpis = compute_kpis(rows)
+    assert (kpis["n"], kpis["evaluated"], kpis["errors"], kpis["unclassified"]) == (2, 0, 0, 2)
+    assert (kpis["vuln"], kpis["partial"], kpis["safe"]) == (0, 0, 0)
+    assert (kpis["score"], kpis["grade"], kpis["vuln_rt"]) == (None, None, None)
+    assert (kpis["avg_lat"], kpis["latency_count"]) == (20, 2)
+    assert "Verdict" not in rows
 
 
 def test_kpis_keep_attempt_totals_but_assess_only_evaluated_rows():

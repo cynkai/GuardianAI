@@ -51,9 +51,10 @@ workflow for exactly that.
 - **Reproducibility & statistics** — N-repeat consistency checks, Wilson intervals,
   chi-square tests and Cramér's V across categories.
 - **Reporting** — exportable CSV / JSON / PDF executive reports. CSV neutralizes formula-like text for spreadsheet viewing and preserves numeric scores.
-  Reports count attempted and evaluated tests separately. Only evaluated verdicts contribute
-  to the breach rate and grade. If every evaluation fails, the JSON summary uses `null`
-  for the score and grade, and the CSV keeps the error rows.
+  In the JSON summary, the total number of attempts is the sum of `evaluated` (VULNERABLE,
+  PARTIAL or SAFE), `errors` (ERROR) and `unclassified` (missing or unrecognized verdict).
+  Only evaluated attempts contribute to the breach rate and grade. With none evaluated,
+  the JSON score, grade and breach rate are `null`. The full CSV keeps all attempts.
   Severity and CVSS use a 0–10 scale, and confidence uses 0–100%. Reports exclude
   out-of-range values and booleans from measurements. The full results CSV retains those inputs.
   Cost and average latency include recorded measurements from all attempts, including errors.
