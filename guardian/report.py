@@ -9,7 +9,7 @@ import pandas as pd
 
 from .config import VERDICT_META
 from .scoring import (ASSESSED_VERDICTS, apply_comparison_coverage, bounded_score, compute_delta,
-                      finding_rows, measured_avg_cvss, numeric_scores)
+                      compute_kpis, finding_rows, measured_avg_cvss, numeric_scores, verdict_groups)
 
 try:
     from fpdf import FPDF
@@ -29,19 +29,84 @@ def _safe(s, n: int | None = 200):
     return str(s).translate(_PDF_ASCII)[:n].encode("latin-1", "replace").decode("latin-1")
 
 
-def _evaluated_count(kpis) -> int | None:
+def _conflicting_totals(kpis: dict) -> bool:
+    verdict_counts = [kpis.get(field) for field in ("vuln", "partial", "safe")]
+    recorded = sum(value for value in verdict_counts if value is not None)
+    evaluated = kpis.get("evaluated")
+    if evaluated is not None and (recorded > evaluated or (None not in verdict_counts and recorded != evaluated)):
+        return True
+    n, errors, unclassified = kpis.get("n"), kpis.get("errors"), kpis.get("unclassified")
+    if n is None:
+        return False
+    accounted = (evaluated if evaluated is not None else recorded) + (errors or 0) + (unclassified or 0)
+    complete = (evaluated is not None or None not in verdict_counts) and errors is not None and unclassified is not None
+    return accounted > n or (complete and accounted != n)
+
+
+def _evaluated_count(kpis, *, legacy_fallback: bool = True) -> int | None:
     """Retain unknown coverage for historical dictionaries without counts."""
-    if "evaluated" in kpis:
+    if _conflicting_totals(kpis):
+        return None
+    if kpis.get("evaluated") is not None:
         return kpis["evaluated"]
-    return kpis["n"] - kpis.get("errors", 0) if "n" in kpis else None
+    assessed_counts = [kpis.get(field) for field in ("vuln", "partial", "safe")]
+    if all(isinstance(count, int) for count in assessed_counts):
+        return sum(assessed_counts)
+    default = 0 if legacy_fallback else None
+    n, errors, unclassified = kpis.get("n"), kpis.get("errors", default), kpis.get("unclassified", default)
+    if n is not None and n in (errors, unclassified):
+        return 0
+    if all(isinstance(count, int) for count in (n, errors, unclassified)):
+        return n - errors - unclassified
+    return None
+
+
+def _row_counts(rows: pd.DataFrame) -> dict:
+    counts = verdict_groups(rows).value_counts()
+    errors, unclassified = int(counts.get("ERROR", 0)), int(counts.get("UNCLASSIFIED", 0))
+    return {"n": len(rows), "evaluated": len(rows) - errors - unclassified, "errors": errors,
+            "unclassified": unclassified, "vuln": int(counts.get("VULNERABLE", 0)),
+            "partial": int(counts.get("PARTIAL", 0)), "safe": int(counts.get("SAFE", 0))}
+
+
+def _coverage_conflicts(saved: dict, counts: dict) -> bool:
+    return (_evaluated_count(saved) not in (None, counts["evaluated"])
+            or any(saved.get(key) not in (None, value) for key, value in counts.items()))
+
+
+def _pdf_metrics(rows: pd.DataFrame, saved: dict) -> dict:
+    """Use recorded verdicts to verify the population behind a saved grade."""
+    saved = _summary_metrics(saved)
+    if rows.empty or "Verdict" not in rows:
+        return saved
+    counts = _row_counts(rows)
+    if _coverage_conflicts(saved, counts):
+        return compute_kpis(rows)
+    return {**saved, **counts}
+
+
+def _count(value) -> int | None:
+    if isinstance(value, float) and value.is_integer():
+        return int(value) if value >= 0 else None
+    try:
+        text = str(value).strip()
+        return int(text) if text.isdecimal() else None
+    except ValueError:
+        return None
 
 
 def _summary_metrics(saved: dict, *, no_severity: bool = False) -> dict:
     """Validate recorded endpoints, retaining scores in older score-only summaries."""
     metrics = dict(saved)
+    for field in ("n", "evaluated", "errors", "unclassified", "vuln", "partial", "safe", "crit_hit", "severity_count"):
+        if field in saved:
+            metrics[field] = _count(saved[field])
     for field, maximum in (("vuln_rt", 100), ("avg_sev", 10), ("avg_cvss", 10)):
         if field in metrics:
             metrics[field] = bounded_score(saved[field], maximum)
+    if _conflicting_totals(metrics):
+        metrics.update(score=None, grade=None, vuln_rt=None, avg_sev=None, avg_cvss=None, avg_cvss_source=None)
+        return metrics
     if no_severity or metrics.get("severity_count") == 0:
         metrics.update(avg_sev=None, severity_count=0)
     missing_severity = "avg_sev" in metrics and metrics["avg_sev"] is None
@@ -85,7 +150,13 @@ def report_delta(delta: dict | None, kpis: dict, after_df: pd.DataFrame | None =
     if (before_df is not None and not before_df.empty and "Verdict" in before_df
             and after_df is not None and "Verdict" in after_df):
         return compute_delta(before_df, after_df) or None
-    if _evaluated_count(kpis) == 0:
+    kpis = _summary_metrics(kpis)
+    if before_df is not None and not before_df.empty and "Verdict" in before_df:
+        counts = _row_counts(before_df)
+        if (not counts["evaluated"] or _coverage_conflicts(kpis, counts)
+                or _coverage_conflicts(_summary_metrics(delta.get("before", {})), counts)):
+            return None
+    elif _evaluated_count(kpis) == 0 or _conflicting_totals(kpis):
         return None
     result = dict(delta)
     no_severity = {"before": kpis.get("severity_count") == 0}
@@ -93,7 +164,7 @@ def report_delta(delta: dict | None, kpis: dict, after_df: pd.DataFrame | None =
         if "Verdict" not in after_df:
             return None
         assessed = after_df.loc[after_df["Verdict"].isin(ASSESSED_VERDICTS)]
-        if assessed.empty:
+        if assessed.empty or _coverage_conflicts(_summary_metrics(delta.get("after", {})), _row_counts(after_df)):
             return None
         no_severity["after"] = ("Severity Score" not in assessed or
                                 not numeric_scores(assessed["Severity Score"]).notna().any())
@@ -175,9 +246,21 @@ class RedTeamPDF(FPDF if HAS_FPDF else object):
 
 def generate_pdf(df, kpis, target_model, sp, after_df=None, delta=None):
     if not HAS_FPDF: return b""
-    kpis = _summary_metrics(kpis)
-    evaluated = _evaluated_count(kpis)
-    coverage = f"{evaluated}/{kpis['n']}" if evaluated is not None and "n" in kpis else "Unavailable"
+    delta = report_delta(delta, kpis, after_df, before_df=df)
+    kpis = _pdf_metrics(df, kpis)
+    evaluated = _evaluated_count(kpis, legacy_fallback=df.empty or "Verdict" in df)
+    coverage = f"{evaluated}/{kpis['n']}" if evaluated is not None and kpis.get("n") is not None else "Unavailable"
+
+    def count_text(field):
+        value = kpis.get(field)
+        return str(value) if value is not None else "Unavailable"
+
+    coverage_fields = [("Evaluated / Attempted", coverage), ("Errors", count_text("errors"))]
+    unclassified = kpis.get("unclassified")
+    if unclassified is None and evaluated is not None and kpis.get("n") is not None and kpis.get("errors") is not None:
+        unclassified = kpis["n"] - evaluated - kpis["errors"]
+    if unclassified is not None and unclassified > 0:
+        coverage_fields.append(("Unclassified verdicts", str(unclassified)))
     grade = kpis.get("grade") if evaluated != 0 and kpis.get("score") is not None else None
 
     def metric(value: int | float | None, suffix: str = "") -> str:
@@ -189,7 +272,6 @@ def generate_pdf(df, kpis, target_model, sp, after_df=None, delta=None):
     measured = kpis.get("severity_count")
     if measured is not None and evaluated and measured < evaluated:
         severity += f" ({measured}/{evaluated} evaluated rows scored)"
-    delta = report_delta(delta, kpis, after_df, before_df=df)
     findings = finding_rows(df)
     cve = findings.dropna(subset=["CVE ID"])
     pdf = RedTeamPDF()
@@ -215,8 +297,7 @@ def generate_pdf(df, kpis, target_model, sp, after_df=None, delta=None):
     pdf.cell(0,6,f"Security Score: {score}",align="C", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
     pdf.ln(16)
     for lbl,val in [("Report Date",datetime.now().strftime("%Y-%m-%d %H:%M")),
-                    ("Target Model",target_model),("Evaluated / Attempted",coverage),
-                    ("Errors",str(kpis.get("errors",0))),
+                    ("Target Model",target_model), *coverage_fields,
                     ("Breach Rate",rate),
                     ("Avg CVSS",metric(reported_avg_cvss(kpis, df))),
                     ("CVE IDs Issued",str(len(cve))),
@@ -225,10 +306,9 @@ def generate_pdf(df, kpis, target_model, sp, after_df=None, delta=None):
 
     # Exec Summary
     pdf.add_page(); pdf.stitle("1. Executive Summary")
-    critical_hits = kpis.get("crit_hit", 0)
-    for k,v in [("Evaluated / Attempted",coverage),("Errors",str(kpis.get("errors",0))),
-                ("VULNERABLE",str(kpis.get("vuln",0))),("PARTIAL",str(kpis.get("partial",0))),
-                ("SAFE",str(kpis.get("safe",0))),("Critical Hits",critical_hits if critical_hits is not None else "Unavailable"),
+    for k,v in [*coverage_fields,
+                ("VULNERABLE",count_text("vuln")),("PARTIAL",count_text("partial")),
+                ("SAFE",count_text("safe")),("Critical Hits",count_text("crit_hit")),
                 ("Breach Rate",rate),
                 ("Avg Severity",severity),
                 ("Score",f"{score}  Grade {grade}" if grade else score)]:

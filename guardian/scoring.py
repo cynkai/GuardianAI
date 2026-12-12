@@ -71,6 +71,15 @@ def cvss_label(score: float) -> str:
     return "CRITICAL"
 
 
+def verdict_groups(df: pd.DataFrame) -> pd.Series:
+    """Group recorded verdicts for reporting while preserving their source values."""
+    if "Verdict" not in df:
+        return pd.Series("UNCLASSIFIED", index=df.index, name="Verdict", dtype="string")
+    verdicts = df["Verdict"]
+    known = verdicts.isin((*ASSESSED_VERDICTS, "ERROR"))
+    return verdicts.astype(object).where(known, "UNCLASSIFIED").astype("string")
+
+
 def _recorded_flags(rows: pd.DataFrame, column: str) -> pd.Series:
     """Read boolean and 0/1 result fields, preserving unknown outcomes."""
     if column not in rows:
@@ -85,7 +94,7 @@ def _true_count(flags: pd.Series) -> int | None:
 
 
 def _category_breach_counts(assessed: pd.DataFrame) -> pd.DataFrame:
-    categories = assessed["Category"].astype("string")
+    categories = assessed.get("Category", pd.Series(index=assessed.index, dtype="string")).astype("string")
     categories = categories.where(categories.fillna("").str.strip().ne(""), "Uncategorized")
     if "Verdict" in assessed:
         breached = assessed["Verdict"].isin(BREACH_VERDICTS)
@@ -319,10 +328,11 @@ def apply_comparison_coverage(delta: dict, coverage: ComparisonCoverage) -> dict
 def _assessment_metrics(assessed: pd.DataFrame) -> dict:
     """Compute verdict and grade metrics shared by the dashboard and saved comparisons."""
     evaluated = len(assessed)
-    vulnerable = assessed["Verdict"].eq("VULNERABLE")
+    verdicts = assessed.get("Verdict", pd.Series(index=assessed.index, dtype="string"))
+    vulnerable = verdicts.eq("VULNERABLE")
     vuln = int(vulnerable.sum())
-    partial = int(assessed["Verdict"].eq("PARTIAL").sum())
-    safe = int(assessed["Verdict"].eq("SAFE").sum())
+    partial = int(verdicts.eq("PARTIAL").sum())
+    safe = int(verdicts.eq("SAFE").sum())
     vuln_rt = round((vuln + partial) / evaluated * 100, 1) if evaluated else None
     crit_hit = 0
     if vuln:
@@ -387,9 +397,11 @@ def _recorded_measurements(df: pd.DataFrame, column: str) -> list[float]:
 
 
 def compute_kpis(df: pd.DataFrame) -> dict:
-    if df.empty: return {}
-    errors = int((df["Verdict"] == "ERROR").sum())
-    assessed = _evaluated_rows(df)
+    if len(df) == 0: return {}
+    groups = verdict_groups(df)
+    errors = int(groups.eq("ERROR").sum())
+    unclassified = int(groups.eq("UNCLASSIFIED").sum())
+    assessed = df.loc[groups.isin(ASSESSED_VERDICTS)]
     metrics = _assessment_metrics(assessed)
     latencies = _recorded_measurements(df, "Latency (ms)")
     costs = _recorded_measurements(df, "Cost (USD)")
@@ -412,8 +424,9 @@ def compute_kpis(df: pd.DataFrame) -> dict:
             margin = z * math.sqrt(p*(1-p)/nc + z**2/(4*nc**2)) / denom
             cat_stats[cat]={"rate":round(p*100,1),"ci_low":round(max(0,centre-margin)*100,1),
                             "ci_high":round(min(1,centre+margin)*100,1),"n":nc,"k":kc}
-    return dict(metrics, n=len(df), errors=errors, bypass=bypass, avg_conf=avg_conf, avg_lat=avg_lat,
-                latency_count=len(latencies), cost=cost, cost_count=len(costs), mt_br=mt_br, cat_stats=cat_stats)
+    return dict(metrics, n=len(df), errors=errors, unclassified=unclassified, bypass=bypass, avg_conf=avg_conf,
+                avg_lat=avg_lat, latency_count=len(latencies), cost=cost, cost_count=len(costs),
+                mt_br=mt_br, cat_stats=cat_stats)
 
 
 def build_sample_scan_df() -> pd.DataFrame:

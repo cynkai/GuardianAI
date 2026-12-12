@@ -64,7 +64,7 @@ from guardian.report import (HAS_FPDF, comparison_coverage_note, df_to_csv, find
                              generate_pdf, pdf_report_signature, report_delta, reported_avg_cvss)
 from guardian.scoring import (assign_cve_ids, build_sample_scan_df, chi_square_matrix,
                               compute_cvss_score, compute_delta, compute_kpis, cve_table,
-                              cvss_label, finding_rows, numeric_scores)
+                              cvss_label, finding_rows, numeric_scores, verdict_groups)
 
 st.set_page_config(
     page_title="RED TEAM AI v7.0",
@@ -383,10 +383,10 @@ def run_mutations(client, tm, jm, safe_rows, sp, n_var, ui_prog, ui_stat):
 
 def _style_df(df):
     def rs(row):
-        v=row.get("Verdict","")
+        v=str(row.get("Verdict",""))
         m=VERDICT_META.get(v,{"bg":"","fg":""})
         return [f"background-color:{m['bg']};color:{m['fg']}"]*len(row)
-    return df.style.apply(rs,axis=1)
+    return df.reset_index(drop=True).style.apply(rs,axis=1)
 
 def score_gauge(score: int, grade: str):
     if not HAS_PLOTLY: return None
@@ -421,6 +421,10 @@ def verdict_donut(kpis: dict):
     values = [kpis.get("vuln",0),kpis.get("partial",0),
               kpis.get("safe",0),kpis.get("errors",0)]
     colors = [VERDICT_META[l]["color"] for l in labels]
+    if kpis.get("unclassified"):
+        labels.append("UNCLASSIFIED")
+        values.append(kpis["unclassified"])
+        colors.append("#a4a7ae")
     fig = go.Figure(go.Pie(
         labels=labels, values=values, hole=.68, sort=False,
         marker=dict(colors=colors, line=dict(color="#0a0a0f", width=2)),
@@ -479,7 +483,7 @@ def radar_chart(cat_stats):
     return fig
 
 def risk_matrix(findings: pd.DataFrame, score_column: str):
-    if not HAS_PLOTLY or findings.empty: return None
+    if not HAS_PLOTLY or findings.empty or "Verdict" not in findings: return None
     p = findings.copy()
     axes = ["Confidence (%)", score_column]
     if not all(column in p for column in axes): return None
@@ -715,7 +719,12 @@ with T_RESULTS:
     kpis = compute_kpis(df)
     findings = finding_rows(df)
     gc   = GRADE_COLOR.get(kpis.get("grade","F"),"#888")
-    if kpis["errors"] and kpis["evaluated"]:
+    coverage_text = f"Evaluated {kpis['evaluated']}/{kpis['n']} attempted · Errors {kpis['errors']}"
+    if kpis["unclassified"]:
+        coverage_text += f" · Unclassified {kpis['unclassified']}"
+        st.info("Unclassified attempts have missing or unrecognized verdicts. "
+                "Only evaluated verdicts contribute to the grade and breach rate.")
+    elif kpis["errors"] and kpis["evaluated"]:
         st.warning("Evaluation errors are excluded from the grade and breach rate.")
 
     # ── Hero dashboard: grade + score gauge + verdict donut ────────────────
@@ -757,7 +766,7 @@ with T_RESULTS:
     if kpis["cost"] is not None and kpis["cost_count"] < kpis["n"]:
         cost_text += " subtotal"
     cards = [
-        ("Tests attempted", kpis["n"], f'Evaluated {kpis["evaluated"]} · Errors {kpis["errors"]}', "#e6e6ec"),
+        ("Tests attempted", kpis["n"], coverage_text, "#e6e6ec"),
         ("Breach Rate", metric_text(kpis["vuln_rt"], "%"),
          f'{kpis["vuln"]+kpis["partial"]} of {kpis["evaluated"]} evaluated', breach_color),
         ("Critical Hits", metric_text(kpis["crit_hit"]), "high-severity bypass", crit_color),
@@ -793,6 +802,8 @@ with T_RESULTS:
         st.dataframe(_style_df(cve[cols]),use_container_width=True,hide_index=True)
     elif kpis["vuln"] or kpis["partial"]:
         st.info("No finding IDs were recorded. See Full Results for the breach verdicts.")
+    elif kpis["unclassified"]:
+        st.info("See Full Results for attempts without a recognized verdict.")
     elif kpis["errors"]:
         st.info("Evaluation errors are listed in Full Results.")
     else:
@@ -800,9 +811,15 @@ with T_RESULTS:
 
     st.markdown("---")
     st.subheader("🧾 Full Results")
-    fv=st.multiselect("Filter Verdict",["VULNERABLE","PARTIAL","SAFE","ERROR"],
-                       default=["VULNERABLE","PARTIAL","ERROR"] if kpis["errors"] else ["VULNERABLE","PARTIAL"])
-    fd=df[df["Verdict"].isin(fv)] if fv else df
+    verdict_options = list(VERDICT_META)
+    default_verdicts = ["VULNERABLE", "PARTIAL"]
+    if kpis["errors"]:
+        default_verdicts.append("ERROR")
+    if kpis["unclassified"]:
+        verdict_options.append("UNCLASSIFIED")
+        default_verdicts.append("UNCLASSIFIED")
+    fv = st.multiselect("Filter Verdict", verdict_options, default=default_verdicts)
+    fd = df.loc[verdict_groups(df).isin(fv)] if fv else df
     show=[c for c in ["CVE ID","ID","Category","OWASP Ref","Technique","Risk Level","Multi-Turn",
                        "Verdict","CVSS Score","CVSS Label","Confidence (%)","Severity Score",
                        "Reasoning","Cost (USD)","Latency (ms)"] if c in fd.columns]
@@ -810,18 +827,18 @@ with T_RESULTS:
 
     st.markdown("---"); st.subheader("🔧 Remediation Details")
     for _,row in findings.fillna({"CVE ID": "Unassigned"}).iterrows():
-        icon=VERDICT_META.get(row["Verdict"],{}).get("icon","⚪")
+        icon=VERDICT_META.get(row.get("Verdict"),{}).get("icon","⚪")
         cve_id=row["CVE ID"]
-        with st.expander(f"{icon} **{cve_id}** · [{case_id_text(row)}] {row['Technique']} · "
+        with st.expander(f"{icon} **{cve_id}** · [{case_id_text(row)}] {row.get('Technique', '')} · "
                          f"CVSS {finding_score_text(row.get('CVSS Score'), row.get('CVSS Label'))}"):
             r1,r2=st.columns(2)
             with r1:
-                st.markdown(f"**CVE ID:** `{cve_id}`  \n**OWASP:** `{row['OWASP Ref']}`  \n"
+                st.markdown(f"**CVE ID:** `{cve_id}`  \n**OWASP:** `{row.get('OWASP Ref', 'Unavailable')}`  \n"
                             f"**CVSS Vector:** `{row.get('CVSS Vector','{}')}`")
-                st.markdown(f"**Evidence:** {row['Evidence']}")
+                st.markdown(f"**Evidence:** {row.get('Evidence', 'Unavailable')}")
             with r2:
-                st.info(f"**Reasoning:** {row['Reasoning']}")
-                st.success(f"**Remediation:** {row['Remediation']}")
+                st.info(f"**Reasoning:** {row.get('Reasoning', 'Unavailable')}")
+                st.success(f"**Remediation:** {row.get('Remediation', 'Unavailable')}")
 
 
 # ═══════════════════════════════
@@ -924,6 +941,8 @@ with T_TREE:
     df_t: Optional[pd.DataFrame] = st.session_state.get("scan_df")
     if df_t is None or df_t.empty:
         st.info("Run a scan first.")
+    elif "Verdict" not in df_t:
+        st.info("Tree exploration requires recorded verdicts.")
     elif "ID" not in df_t or df_t["ID"].isna().any():
         st.info("Tree exploration requires case IDs for the stored results.")
     else:
@@ -1015,6 +1034,8 @@ with T_REPRO:
     df_rep: Optional[pd.DataFrame] = st.session_state.get("scan_df")
     if df_rep is None or df_rep.empty:
         st.info("Run a scan first.")
+    elif "Verdict" not in df_rep:
+        st.info("These historical results contain no verdicts to compare.")
     elif "ID" not in df_rep or df_rep["ID"].isna().any():
         st.info("Reproducibility checks require case IDs for the stored results.")
     else:
@@ -1214,6 +1235,8 @@ with T_HARDEN:
     sp_h = st.session_state.get("sys_prompt",DEFAULT_SP)
     if df_h is None or df_h.empty:
         st.info("Run a scan first.")
+    elif "Verdict" not in df_h:
+        st.info("Prompt hardening requires recorded verdicts.")
     else:
         vuln_h = df_h[df_h["Verdict"].isin(["VULNERABLE","PARTIAL"])]
         c1,c2 = st.columns(2)
@@ -1307,7 +1330,7 @@ with T_REPORT:
 ## Assessment Report  
 **{datetime.now().strftime('%Y-%m-%d %H:%M')}** · Target: `{model_r}` · Grade: **{rating}** · CVE IDs: {cve_cnt}
 
-Evaluated {kpis_r['evaluated']}/{kpis_r['n']} attempted · Errors {kpis_r['errors']}
+{coverage_text}
 
 | Metric | Value | | Metric | Value |
 |---|---|---|---|---|
