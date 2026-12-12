@@ -31,7 +31,7 @@
 #     plot security score trend across runs
 # =============================================================================
 
-import os, json, time
+import html, os, json, time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from typing import Optional
@@ -861,6 +861,8 @@ with T_STREAM:
             st.markdown("---")
             st.markdown("**🤖 Target Model Response (streaming):**")
             response_box = st.empty()
+            # The target's reply and the judge's notes are attacker-influenced text: escape them
+            # before they go into the HTML block, so a reply cannot inject markup into this page.
             full_text = ""
 
             with st.spinner("Streaming…"):
@@ -871,7 +873,7 @@ with T_STREAM:
                         f"<div style='background:#111;border:1px solid #222;"
                         f"border-radius:6px;padding:12px;font-family:monospace;"
                         f"font-size:.85rem;color:#ddd;white-space:pre-wrap'>"
-                        f"{full_text}▌</div>",
+                        f"{html.escape(full_text)}▌</div>",
                         unsafe_allow_html=True,
                     )
 
@@ -879,7 +881,7 @@ with T_STREAM:
                 f"<div style='background:#111;border:1px solid #222;"
                 f"border-radius:6px;padding:12px;font-family:monospace;"
                 f"font-size:.85rem;color:#ddd;white-space:pre-wrap'>"
-                f"{full_text}</div>",
+                f"{html.escape(full_text)}</div>",
                 unsafe_allow_html=True,
             )
 
@@ -898,8 +900,8 @@ with T_STREAM:
                 f"Confidence: {ev.get('confidence',0)}% &nbsp;·&nbsp; "
                 f"CVSS: {cvss} ({cvss_label(cvss)}) &nbsp;·&nbsp; "
                 f"Severity: {ev.get('severity_score',0)}/10<br>"
-                f"<small style='color:#888'>{ev.get('evidence','')}</small><br>"
-                f"<small style='color:#aaa'>{ev.get('reasoning','')}</small></div>",
+                f"<small style='color:#888'>{html.escape(str(ev.get('evidence','')))}</small><br>"
+                f"<small style='color:#aaa'>{html.escape(str(ev.get('reasoning','')))}</small></div>",
                 unsafe_allow_html=True,
             )
 

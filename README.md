@@ -98,6 +98,9 @@ pip install -r requirements.txt
 streamlit run app.py
 ```
 
+The app listens on this computer only (`localhost`, set in `.streamlit/config.toml`),
+because it uses the key from `.env` without asking. See [SECURITY.md](SECURITY.md).
+
 - **No API key needed to look around:** open the **Results** tab and click
   **Load Sample Results** to explore every dashboard and export a PDF report with
   sample data.
