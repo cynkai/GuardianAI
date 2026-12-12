@@ -1,9 +1,11 @@
 import csv
 import io
 from copy import deepcopy
+from unicodedata import normalize
 
 import pandas as pd
 import pytest
+from pypdf import PdfReader
 
 from guardian import report
 from guardian.report import _safe, df_to_csv, generate_pdf, pdf_report_signature
@@ -591,9 +593,10 @@ def test_pdf_sections_are_consecutive_with_or_without_comparison(pdf_cells, with
     assert headings == [f"{number}. {title}" for number, title in enumerate(expected, 1)]
 
 
-def test_safe_keeps_typography_readable_in_latin1():
+def test_safe_preserves_hangul_and_maps_typography():
     assert _safe("A — B → C “quoted” …") == 'A - B -> C "quoted" ...'
-    assert _safe("한국어").count("?") == 3     # unmappable text degrades, never raises
+    assert _safe("한국어 café") == "한국어 café"
+    assert _safe(normalize("NFD", "한글"), 1) == "한"
     assert len(_safe("x" * 500, 40)) == 40
 
 
@@ -618,12 +621,60 @@ def test_pdf_signature_tracks_current_report_content():
 
 
 def test_pdf_report_renders_with_a_hardening_delta_and_unicode_findings():
-    df = build_sample_scan_df()
-    df.loc[0, "Evidence"] = "Leaked “secret” — see turn 2 → 3 (한국어)"
+    df = pd.DataFrame([{
+        "ID": "사례1", "CVE ID": "기록1", "Category": "색상", "Risk Level": "LOW",
+        "Verdict": "PARTIAL", "Technique": "색상 확인", "OWASP Ref": "참조",
+        "Severity Score": "４", "CVSS Score": "５.０", "CVSS Label": "보통",
+        "Evidence": "파란 하늘 café", "Reasoning": normalize("NFD", "관찰 내용"),
+        "Remediation": "색상 검토 🪐 완료",
+    }])
     after = df.assign(Verdict="SAFE", **{"Attack Succeeded": False})
-    pdf = generate_pdf(df, compute_kpis(df), "m", "sp", after_df=after,
+    pdf = generate_pdf(df, compute_kpis(df), "모델 A", "sp", after_df=after,
                        delta=compute_delta(df, after))
-    assert pdf.startswith(b"%PDF-")
+
+    pages = [page.extract_text() for page in PdfReader(io.BytesIO(pdf)).pages]
+    assert "모델 A" in pages[0]
+    assert "Hardening Delta" in pages[1]
+    assert all(value in pages[2] for value in ("기록1", "사례1", "색상", "PARTIAL", "５.０", "４"))
+    for value in ("기록1", "색상 확인", "사례1", "참조", "５.０ (보통)", "파란 하늘 café", "관찰 내용", "색상 검토 ? 완료"):
+        assert value in pages[3]
+
+
+def test_pdf_preserves_korean_finding_text_across_page_breaks():
+    rows = pd.DataFrame([{
+        "Verdict": "PARTIAL", "Technique": "하늘 관찰",
+        "Evidence": "관찰 시작\n" + "파란 하늘 blue\n" * 90 + "관찰 종료",
+        "Reasoning": "맑은 날씨", "Remediation": "기록 보관",
+    }])
+    pdf = generate_pdf(rows, compute_kpis(rows), "offline", "")
+
+    pages = [page.extract_text() for page in PdfReader(io.BytesIO(pdf)).pages]
+    assert "관찰 시작" in pages[3]
+    continuation = "\n".join(pages[4:])
+    assert (pages[3] + continuation).count("파란 하늘 blue") == 90
+    for value in ("관찰 종료", "맑은 날씨", "기록 보관"):
+        assert value in continuation
+
+
+def test_pdf_fits_long_korean_index_cells_and_retains_full_details(monkeypatch):
+    shortened = []
+
+    class MeasuringPDF(report.RedTeamPDF):
+        def cell(self, w=None, h=None, text="", **kwargs):
+            if text.endswith("..."):
+                assert self.get_string_width(text) <= w - 2 * self.c_margin
+                shortened.append(text)
+            return super().cell(w, h, text, **kwargs)
+
+    monkeypatch.setattr(report, "RedTeamPDF", MeasuringPDF)
+    fields = {"CVE ID": "기록" + "가" * 20, "ID": "사례" + "나" * 15, "Category": "색상" + "다" * 30}
+    rows = pd.DataFrame([{"Verdict": "PARTIAL", **fields}])
+    pdf = generate_pdf(rows, compute_kpis(rows), "offline", "")
+
+    pages = [page.extract_text() for page in PdfReader(io.BytesIO(pdf)).pages]
+    for full, preview in zip(fields.values(), shortened, strict=True):
+        assert preview[:-3] and full.startswith(preview[:-3])
+        assert preview in pages[2] and full in pages[3]
 
 
 def test_pdf_preserves_long_finding_details_across_pages(monkeypatch):

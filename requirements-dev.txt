@@ -1,5 +1,6 @@
 -r requirements.txt
 pytest==9.1.1
 pyflakes==4.0.1
+pypdf==7.3.1  # check text in exported PDFs
 playwright==1.63.0  # offline label form browser tests
 openai==3.24.0  # optional: scripts/ --provider openai

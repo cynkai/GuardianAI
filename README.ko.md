@@ -60,6 +60,9 @@ LLM이 실제 서비스에 도입되면서 탈옥(Jailbreak), 프롬프트 인�
   누락되거나 해석할 수 없는 값 때문에 건수를 확정할 수 없으면 JSON에는 `null`을 기록합니다.
   저장된 비교에서 동일한 사례를 평가했다고 기록했지만 공통 사례 수가 맞지 않으면
   보고서에는 두 평가의 값을 표시하고, JSON의 변화량에는 `null`을 기록합니다.
+  오프라인에서도 PDF의 한글을 검색하고 복사할 수 있습니다. 색인에서 생략된 긴 항목은 상세 페이지에 전체가 표시됩니다.
+  함께 배포하는 [Gothic A1 Regular](https://github.com/google/fonts/tree/3ab2d94b73baca0964033f6bcb0346fdba01a374/ofl/gothica1)
+  글꼴에는 [SIL Open Font License 1.1](assets/fonts/OFL.txt)이 적용됩니다.
 
 ## 아키텍처
 

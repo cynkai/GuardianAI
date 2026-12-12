@@ -64,6 +64,9 @@ workflow for exactly that.
   text forms. If missing or unrecognized flags leave a count undetermined, its JSON value is `null`.
   If a saved comparison claims the same cases were evaluated but its overlap counts disagree,
   the report shows both runs' values and exports their changes as `null`.
+  Korean text in PDFs is searchable offline. Long index entries appear in full under Detailed Findings.
+  The bundled [Gothic A1 Regular](https://github.com/google/fonts/tree/3ab2d94b73baca0964033f6bcb0346fdba01a374/ofl/gothica1)
+  font is distributed under the [SIL Open Font License 1.1](assets/fonts/OFL.txt).
 
 ## Architecture
 
