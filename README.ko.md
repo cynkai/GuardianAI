@@ -94,6 +94,9 @@ pip install -r requirements.txt
 streamlit run app.py
 ```
 
+앱은 `.env`의 키를 묻지 않고 쓰므로 이 컴퓨터에서만 접속을 받습니다(`localhost`, `.streamlit/config.toml`).
+자세한 내용은 [SECURITY.md](SECURITY.md)에 있습니다.
+
 - **API 키 없이 둘러보기:** **Results** 탭에서 **Load Sample Results**를 누르면
   샘플 데이터로 모든 대시보드를 보고 PDF 리포트까지 내보낼 수 있습니다.
 - **실제 스캔**에는 Gemini API 키가 필요합니다. `cp .env.example .env` 후

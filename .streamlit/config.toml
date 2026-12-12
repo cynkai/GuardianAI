@@ -1,0 +1,8 @@
+# Listen on this computer only. The app uses GEMINI_API_KEY from .env without asking,
+# so a server open on the network would let anyone on the same Wi-Fi run scans on your key.
+# To expose it on purpose, pass --server.address explicitly.
+[server]
+address = "localhost"
+
+[browser]
+gatherUsageStats = false
