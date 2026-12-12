@@ -54,6 +54,8 @@ workflow for exactly that.
   Reports count attempted and evaluated tests separately. Only evaluated verdicts contribute
   to the breach rate and grade. If every evaluation fails, the JSON summary uses `null`
   for the score and grade, and the CSV keeps the error rows.
+  Severity and CVSS use a 0–10 scale, and confidence uses 0–100%. Reports exclude
+  out-of-range values and booleans from measurements. The full results CSV retains those inputs.
   Cost and average latency include recorded measurements from all attempts, including errors.
   The JSON fields `cost_count` and `latency_count` give the number of measurements for each.
   A partial cost is a subtotal. A metric with no measurements is `null`.

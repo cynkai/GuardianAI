@@ -215,6 +215,44 @@ def test_stored_findings_keep_measured_and_missing_cvss_distinct(monkeypatch, do
     assert downloads["📥 Download PDF"].startswith(b"%PDF-")
 
 
+def test_out_of_range_scores_are_excluded_from_reports_and_retained_in_raw_results(monkeypatch, downloads, stored_rows):
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"))
+    rows = stored_rows.assign(**{
+        "CVSS Score": ["19", "8", "0"], "CVSS Label": ["CRITICAL", "HIGH", "NONE"],
+        "Severity Score": ["25", "4", "2"], "Confidence (%)": ["50", "80", "150"],
+    })
+    app.session_state["scan_df"] = rows
+    app.run(timeout=30)
+
+    assert not app.exception
+    kpis = json.loads(downloads["📥 JSON"], parse_constant=pytest.fail)["kpis"]
+    assert (kpis["avg_cvss"], kpis["avg_sev"], kpis["avg_conf"]) == (4.0, 3.0, 65.0)
+    assert (kpis["severity_count"], kpis["evaluated"], kpis["score"], kpis["grade"]) == (2, 3, 24, "F")
+
+    results = next(tab for tab in app.tabs if "Results" in tab.label)
+    charts = [json.loads(chart.proto.spec) for chart in results.get("plotly_chart")]
+    assert [label for chart in charts for trace in chart["data"] if trace["type"] == "scatter"
+            for label in trace["text"]] == ["LOCAL-2"]
+    assert any("[example-1]" in item.label and item.label.endswith("CVSS Unavailable") for item in results.expander)
+    report = next(tab for tab in app.tabs if "Report" in tab.label)
+    overview = next(md.value for md in report.markdown if "Assessment Report" in md.value)
+    assert "F (24/100)" in overview and "| Avg CVSS | 4.0 |" in overview
+    assert "LOCAL-2(example-2), LOCAL-3(example-3), LOCAL-1(example-1)" in overview
+    for section, column in [(results, "Evidence"), (report, "Remediation")]:
+        index = next(table.value for table in section.dataframe if column in table.value).set_index("ID")
+        assert pd.isna(index.loc["example-1", "CVSS Score"])
+        assert pd.isna(index.loc["example-1", "CVSS Label"])
+        assert float(index.loc["example-3", "CVSS Score"]) == 0.0
+
+    raw = next(table.value for table in results.dataframe if "Reasoning" in table.value)
+    exported = pd.read_csv(io.BytesIO(downloads["📥 CSV"]), dtype=str)
+    for column in ("CVSS Score", "CVSS Label", "Severity Score", "Confidence (%)"):
+        assert raw[column].tolist() == exported[column].tolist() == rows[column].tolist()
+    next(button for button in report.button if "Generate PDF" in button.label).click().run()
+    assert not app.exception and downloads["📥 Download PDF"].startswith(b"%PDF-")
+
+
 @pytest.mark.parametrize("partial", [False, True], ids=["no-severity", "partial-severity"])
 def test_missing_severity_keeps_verdict_comparison_and_exports(monkeypatch, downloads, stored_rows, partial):
     monkeypatch.setenv("GEMINI_API_KEY", "")

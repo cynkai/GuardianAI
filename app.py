@@ -730,14 +730,14 @@ with T_RESULTS:
         if not kpis["evaluated"]:
             st.info("Ungraded — no usable verdicts. Security score and breach rate are N/A.")
         elif not kpis["severity_count"]:
-            st.info("Ungraded — no severity scores were recorded for evaluated results.")
+            st.info("Ungraded — evaluated results need at least one severity score between 0 and 10.")
         elif kpis["crit_hit"] is None:
             st.info("Ungraded — risk levels are missing for vulnerable cases.")
         else:
             g = score_gauge(kpis["score"], kpis["grade"])
             if g: st.plotly_chart(g, use_container_width=True, config={"displayModeBar": False})
             if kpis["severity_count"] < kpis["evaluated"]:
-                st.caption(f"Severity recorded for {kpis['severity_count']} of {kpis['evaluated']} evaluated results.")
+                st.caption(f"Valid severity scores for {kpis['severity_count']} of {kpis['evaluated']} evaluated results.")
     with hr:
         d = verdict_donut(kpis)
         if d: st.plotly_chart(d, use_container_width=True, config={"displayModeBar": False})
@@ -1320,7 +1320,7 @@ Evaluated {kpis_r['evaluated']}/{kpis_r['n']} attempted · Errors {kpis_r['error
         if kpis_r["errors"]:
             st.info("Evaluation errors are excluded from the grade and breach rate.")
         if kpis_r["severity_count"] < kpis_r["evaluated"]:
-            st.caption(f"Severity recorded for {kpis_r['severity_count']} of {kpis_r['evaluated']} evaluated results.")
+            st.caption(f"Valid severity scores for {kpis_r['severity_count']} of {kpis_r['evaluated']} evaluated results.")
         if delta_r:
             st.markdown(f"**Hardening comparison** — {comparison_summary(delta_r)}")
             if note := comparison_coverage_note(delta_r):

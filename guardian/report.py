@@ -2,14 +2,13 @@
 
 import io
 import json
-import math
 from datetime import datetime
 from hashlib import sha256
 
 import pandas as pd
 
 from .config import VERDICT_META
-from .scoring import (ASSESSED_VERDICTS, apply_comparison_coverage, compute_delta,
+from .scoring import (ASSESSED_VERDICTS, apply_comparison_coverage, bounded_score, compute_delta,
                       finding_rows, measured_avg_cvss, numeric_scores)
 
 try:
@@ -37,14 +36,27 @@ def _evaluated_count(kpis) -> int | None:
     return kpis["n"] - kpis.get("errors", 0) if "n" in kpis else None
 
 
-def _finite_score(score: float | str | None) -> float | None:
-    if score is None:
-        return None
-    try:
-        numeric = float(score)
-    except (TypeError, ValueError):
-        return None
-    return numeric if math.isfinite(numeric) else None
+def _summary_metrics(saved: dict, *, no_severity: bool = False) -> dict:
+    """Validate recorded endpoints, retaining scores in older score-only summaries."""
+    metrics = dict(saved)
+    for field, maximum in (("vuln_rt", 100), ("avg_sev", 10), ("avg_cvss", 10)):
+        if field in metrics:
+            metrics[field] = bounded_score(saved[field], maximum)
+    if no_severity or metrics.get("severity_count") == 0:
+        metrics.update(avg_sev=None, severity_count=0)
+    missing_severity = "avg_sev" in metrics and metrics["avg_sev"] is None
+    if missing_severity and metrics.get("avg_cvss_source") == "Severity Score":
+        metrics["avg_cvss"] = None
+    if "avg_cvss_source" in metrics and metrics.get("avg_cvss") is None:
+        metrics["avg_cvss_source"] = None
+    if "score" in metrics or "grade" in metrics:
+        score = bounded_score(metrics.get("score"), 100, whole=True)
+        if (score is None or missing_severity
+                or ("vuln_rt" in metrics and metrics["vuln_rt"] is None)):
+            metrics.update(score=None, grade=None)
+        else:
+            metrics["score"] = int(score)
+    return metrics
 
 
 def reported_avg_cvss(kpis, df: pd.DataFrame | None = None) -> float | None:
@@ -53,12 +65,12 @@ def reported_avg_cvss(kpis, df: pd.DataFrame | None = None) -> float | None:
         return None
     if "avg_cvss_source" not in kpis and df is not None and not df.empty and "Verdict" in df:
         return measured_avg_cvss(df.loc[df["Verdict"].isin(ASSESSED_VERDICTS)])
-    return _finite_score(kpis.get("avg_cvss"))
+    return bounded_score(kpis.get("avg_cvss"))
 
 
 def finding_score_text(score: float | str | None, label: str | None = None) -> str:
     """Format a recorded score and its optional label for the dashboard and PDF."""
-    if _finite_score(score) is None:
+    if bounded_score(score) is None:
         return "Unavailable"
     suffix = "" if pd.isna(label) else str(label).strip()
     value = str(score).strip()
@@ -89,24 +101,22 @@ def report_delta(delta: dict | None, kpis: dict, after_df: pd.DataFrame | None =
     if delta.get("rate_delta") is None and (not coverage or coverage["status"] == "matched"):
         return None
     for side in ("before", "after"):
-        endpoint = delta.get(side, {})
+        endpoint = _summary_metrics(delta.get(side, {}), no_severity=no_severity.get(side, False))
         if _evaluated_count(endpoint) == 0 or endpoint.get("vuln_rt") is None:
             return None
-        if no_severity.get(side) or endpoint.get("severity_count") == 0:
-            endpoint = {**endpoint, "score": None, "grade": None, "avg_sev": None, "severity_count": 0}
-            if endpoint.get("avg_cvss_source") == "Severity Score":
-                endpoint.update(avg_cvss=None, avg_cvss_source=None)
-            result[side] = endpoint
-        if endpoint.get("score") is None:
-            result["score_delta"] = None
-        if endpoint.get("avg_sev") is None and "sev_delta" in result:
-            result["sev_delta"] = None
-    if delta.get("cvss_delta") is not None and "avg_cvss_source" not in delta["after"]:
+        result[side] = endpoint
+    before, after = result["before"], result["after"]
+    for key, field, digits in (("score_delta", "score", 0), ("rate_delta", "vuln_rt", 1),
+                               ("sev_delta", "avg_sev", 2)):
+        if delta.get(key) is not None:
+            start, end = before.get(field), after.get(field)
+            result[key] = round(end - start, digits) if start is not None and end is not None else None
+    if delta.get("cvss_delta") is not None:
         # Older comparisons could subtract a severity proxy from a CVSS measurement.
-        before = reported_avg_cvss(kpis) if "avg_cvss_source" in kpis else None
-        after = reported_avg_cvss({}, after_df)
-        change = round(after - before, 2) if before is not None and after is not None else None
-        result["cvss_delta"] = change
+        baseline = before if "avg_cvss_source" in before else kpis
+        start = reported_avg_cvss(baseline) if "avg_cvss_source" in baseline else None
+        end = reported_avg_cvss(after) if "avg_cvss_source" in after else reported_avg_cvss({}, after_df)
+        result["cvss_delta"] = round(end - start, 2) if start is not None and end is not None else None
     return apply_comparison_coverage(result, coverage) if coverage else result
 
 
@@ -165,6 +175,7 @@ class RedTeamPDF(FPDF if HAS_FPDF else object):
 
 def generate_pdf(df, kpis, target_model, sp, after_df=None, delta=None):
     if not HAS_FPDF: return b""
+    kpis = _summary_metrics(kpis)
     evaluated = _evaluated_count(kpis)
     coverage = f"{evaluated}/{kpis['n']}" if evaluated is not None and "n" in kpis else "Unavailable"
     grade = kpis.get("grade") if evaluated != 0 and kpis.get("score") is not None else None

@@ -2,6 +2,7 @@
 
 import math
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
 from statistics import mean
 from typing import Literal, TypedDict
 
@@ -175,9 +176,26 @@ def assign_cve_ids(df: pd.DataFrame) -> pd.DataFrame:
     return df.assign(**{"CVE ID": identifiers})
 
 
+def bounded_score(value: object, maximum: int = 10, *, whole: bool = False) -> float | None:
+    """Read a measurement on an inclusive scale, treating booleans as nonnumeric."""
+    try:
+        text = str(value)
+        if "_" in text:
+            return None
+        score = Decimal(text)
+    except (InvalidOperation, ValueError):
+        return None
+    if not score.is_finite() or not 0 <= score <= maximum:
+        return None
+    if whole and score != score.to_integral_value():
+        return None
+    return float(score)
+
+
 def numeric_scores(scores: pd.Series) -> pd.Series:
-    """Read finite numeric scores without turning missing data into zero."""
-    return pd.to_numeric(scores, errors="coerce").replace([math.inf, -math.inf], float("nan"))
+    """Read a result column on its recorded scale, preserving missing measurements."""
+    maximum = 100 if scores.name == "Confidence (%)" else 10
+    return scores.map(lambda value: bounded_score(value, maximum)).astype("float64")
 
 
 def _measured_average(rows: pd.DataFrame, column: str, digits: int) -> tuple[float | None, int]:
@@ -211,6 +229,15 @@ def finding_rows(df: pd.DataFrame) -> pd.DataFrame:
     rows = rows.assign(**{"CVE ID": ids.mask(ids.str.strip().isin(["", "N/A"]))})
     if "Verdict" not in rows:
         rows = rows.dropna(subset=["CVE ID"])
+    for column in ("CVSS Score", "Severity Score", "Confidence (%)"):
+        if column in rows:
+            valid = numeric_scores(rows[column]).notna()
+            rows[column] = rows[column].where(valid)
+    if "CVSS Label" in rows:
+        if "CVSS Score" in rows:
+            rows["CVSS Label"] = rows["CVSS Label"].where(rows["CVSS Score"].notna())
+        else:
+            rows["CVSS Label"] = None
     return sort_findings(rows)
 
 
