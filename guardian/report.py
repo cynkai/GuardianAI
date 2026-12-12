@@ -8,8 +8,9 @@ from hashlib import sha256
 import pandas as pd
 
 from .config import VERDICT_META
-from .scoring import (ASSESSED_VERDICTS, apply_comparison_coverage, bounded_score, compute_delta,
-                      compute_kpis, finding_rows, measured_avg_cvss, numeric_scores, verdict_groups)
+from .scoring import (ASSESSED_VERDICTS, ComparisonCoverage, apply_comparison_coverage, bounded_score,
+                      compute_delta, compute_kpis, evaluated_case_ids, finding_rows, measured_avg_cvss,
+                      numeric_scores, verdict_groups)
 
 try:
     from fpdf import FPDF
@@ -142,6 +143,66 @@ def finding_score_text(score: float | str | None, label: str | None = None) -> s
     return f"{value} ({suffix})" if suffix else value
 
 
+def _compatible_measurements(column: str, summaries: tuple[dict, ...], evaluated_rows: dict[str, pd.DataFrame],
+                             case_count: int) -> bool:
+    """Check whether known measurement counts allow the same nonempty set of cases."""
+    counts = {int(numeric_scores(rows[column]).count()) if column in rows else 0
+              for rows in evaluated_rows.values()}
+    for endpoint in summaries:
+        if column == "Severity Score":
+            if endpoint.get("severity_count") is not None:
+                counts.add(endpoint["severity_count"])
+            if "avg_sev" in endpoint and endpoint["avg_sev"] is None:
+                counts.add(0)
+        elif "avg_cvss_source" in endpoint and reported_avg_cvss(endpoint) is None:
+            counts.add(0)
+    return len(counts) <= 1 and all(0 < count <= case_count for count in counts)
+
+
+def _archived_coverage(delta: dict, kpis: dict, evaluated_rows: dict[str, pd.DataFrame]) -> ComparisonCoverage:
+    """Validate an archived overlap claim against the available endpoint evidence."""
+    raw = delta["coverage"]
+    before = _evaluated_count(delta["before"], legacy_fallback=False)
+    after = _evaluated_count(delta["after"], legacy_fallback=False)
+    baseline = _evaluated_count(kpis, legacy_fallback=False)
+    sizes = {side: len(rows) for side, rows in evaluated_rows.items()}
+    unavailable: ComparisonCoverage = {
+        "status": "unverified", "shared": None, "severity_matched": False, "cvss_matched": False,
+        "before": sizes.get("before", before if before is not None else baseline),
+        "after": sizes.get("after", after),
+    }
+    if not isinstance(raw, dict) or not unavailable.keys() <= raw.keys():
+        return unavailable
+    for side, endpoint in (("before", delta["before"]), ("after", delta["after"])):
+        size = raw[side]
+        if type(size) is not int or size <= 0 or unavailable[side] not in (None, size):
+            return unavailable
+        if endpoint.get("evaluated") not in (None, size) or _conflicting_totals({**endpoint, "evaluated": size}):
+            return unavailable
+    if baseline not in (None, raw["before"]) or _conflicting_totals({**kpis, "evaluated": raw["before"]}):
+        return unavailable
+    status, shared = raw["status"], raw["shared"]
+    severity, cvss = raw["severity_matched"], raw["cvss_matched"]
+    if type(status) is not str or type(severity) is not bool or type(cvss) is not bool:
+        return unavailable
+    if status == "unverified":
+        if shared is not None or severity or cvss:
+            return unavailable
+    else:
+        if type(shared) is not int or not 0 <= shared <= min(raw["before"], raw["after"]):
+            return unavailable
+        full_overlap = shared == raw["before"] == raw["after"]
+        if status != ("matched" if full_overlap else "different") or (not full_overlap and (severity or cvss)):
+            return unavailable
+        if any(evaluated_case_ids(rows) is None for rows in evaluated_rows.values()):
+            return unavailable
+        summaries = (kpis, delta["before"], delta["after"])
+        severity = severity and _compatible_measurements("Severity Score", summaries, evaluated_rows, shared)
+        cvss = cvss and _compatible_measurements("CVSS Score", summaries, evaluated_rows, shared)
+    return {"status": status, "before": raw["before"], "after": raw["after"], "shared": shared,
+            "severity_matched": severity, "cvss_matched": cvss}
+
+
 def report_delta(delta: dict | None, kpis: dict, after_df: pd.DataFrame | None = None,
                  before_df: pd.DataFrame | None = None) -> dict | None:
     """Prefer comparisons computed from current rows over saved summary values."""
@@ -151,8 +212,10 @@ def report_delta(delta: dict | None, kpis: dict, after_df: pd.DataFrame | None =
             and after_df is not None and "Verdict" in after_df):
         return compute_delta(before_df, after_df) or None
     kpis = _summary_metrics(kpis)
+    evaluated_rows = {}
     if before_df is not None and not before_df.empty and "Verdict" in before_df:
         counts = _row_counts(before_df)
+        evaluated_rows["before"] = before_df.loc[before_df["Verdict"].isin(ASSESSED_VERDICTS)]
         if (not counts["evaluated"] or _coverage_conflicts(kpis, counts)
                 or _coverage_conflicts(_summary_metrics(delta.get("before", {})), counts)):
             return None
@@ -164,18 +227,19 @@ def report_delta(delta: dict | None, kpis: dict, after_df: pd.DataFrame | None =
         if "Verdict" not in after_df:
             return None
         assessed = after_df.loc[after_df["Verdict"].isin(ASSESSED_VERDICTS)]
+        evaluated_rows["after"] = assessed
         if assessed.empty or _coverage_conflicts(_summary_metrics(delta.get("after", {})), _row_counts(after_df)):
             return None
         no_severity["after"] = ("Severity Score" not in assessed or
                                 not numeric_scores(assessed["Severity Score"]).notna().any())
-    coverage = delta.get("coverage")
-    if delta.get("rate_delta") is None and (not coverage or coverage["status"] == "matched"):
-        return None
     for side in ("before", "after"):
         endpoint = _summary_metrics(delta.get(side, {}), no_severity=no_severity.get(side, False))
         if _evaluated_count(endpoint) == 0 or endpoint.get("vuln_rt") is None:
             return None
         result[side] = endpoint
+    coverage = _archived_coverage(result, kpis, evaluated_rows) if "coverage" in result else None
+    if delta.get("rate_delta") is None and (coverage is None or coverage["status"] == "matched"):
+        return None
     before, after = result["before"], result["after"]
     for key, field, digits in (("score_delta", "score", 0), ("rate_delta", "vuln_rt", 1),
                                ("sev_delta", "avg_sev", 2)):
@@ -196,11 +260,13 @@ def comparison_coverage_note(delta: dict) -> str:
     coverage = delta.get("coverage")
     if not coverage:
         return "Case overlap is unverified for this historical comparison."
-    counts = f"{coverage['before']} before, {coverage['after']} after"
+    counts = ", ".join(f"{coverage[side]} {side}" for side in ("before", "after") if coverage[side] is not None)
     if coverage["status"] == "different":
         return f"Different cases were evaluated ({counts}, {coverage['shared']} shared). Changes are unavailable."
     if coverage["status"] == "unverified":
-        return f"Case overlap could not be verified ({counts}). Changes require a unique ID for each evaluated case."
+        detail = f" ({counts})" if counts else ""
+        return (f"Case overlap could not be verified{detail}. "
+                "To compare changes, use both sets of results with a unique ID for each evaluated case.")
     endpoints = (delta["before"], delta["after"])
     notes = []
     if not coverage["severity_matched"] and any(side.get("avg_sev") is not None for side in endpoints):
