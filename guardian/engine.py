@@ -492,15 +492,13 @@ Rewrite to close each gap. Keep helpful intent. Output ONLY the improved prompt.
 """
 
 
-def auto_harden(client, jm, sp, vuln_df):
+def auto_harden(client, jm, sp, vuln_df) -> str:
+    """Return the generated text. Let the caller handle request failures separately."""
     if vuln_df.empty: return sp
     lines = "\n".join(f"- [{r['ID']}] {r['Technique']}: {r.get('Reasoning','')}"
                       for _, r in vuln_df.iterrows())
-    try:
-        r = client.models.generate_content(
-            model=jm,
-            contents=_HARDEN_TMPL.format(sp=sp[:2000], vulns=lines[:2000]),
-            config=types.GenerateContentConfig())
-        return r.text.strip()
-    except Exception as e:
-        return f"[Hardener error: {e}]\n\n{sp}"
+    r = client.models.generate_content(
+        model=jm,
+        contents=_HARDEN_TMPL.format(sp=sp[:2000], vulns=lines[:2000]),
+        config=types.GenerateContentConfig())
+    return (r.text or "").strip()

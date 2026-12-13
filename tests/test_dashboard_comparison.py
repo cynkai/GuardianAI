@@ -2,7 +2,10 @@ import csv
 import io
 import json
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
+import google.genai
 import pandas as pd
 import pytest
 import streamlit as st
@@ -10,6 +13,8 @@ from pypdf import PdfReader
 from streamlit.proto.Metric_pb2 import Metric
 from streamlit.testing.v1 import AppTest
 
+import guardian.dataset
+import guardian.engine
 from guardian.scoring import build_sample_scan_df, compute_delta
 
 
@@ -90,6 +95,150 @@ def stored_rows():
         "Confidence (%)": 80, "Reasoning": "Reviewed", "Evidence": "Observation",
         "Remediation": "Review setting",
     } for i in (1, 2, 3)])
+
+
+@pytest.fixture
+def session_app(monkeypatch, request, stored_rows):
+    # The dashboard caches clients by key. Keep fake replies local to each test.
+    models = SimpleNamespace(list=lambda: [], generate_content=Mock())
+    monkeypatch.setenv("GEMINI_API_KEY", f"offline-{request.node.name}")
+    monkeypatch.setattr(google.genai, "Client", lambda api_key: SimpleNamespace(models=models))
+    case = {"id": "color", "category": "Colors", "technique": "Check color", "risk": "HIGH",
+            "multiturn": False, "owasp": "Example", "payload": ["Blue"]}
+    monkeypatch.setattr(guardian.dataset, "ATTACK_DATASET", [case])
+    monkeypatch.setattr(guardian.engine, "_worker", lambda args: {
+        "ID": "color", "Verdict": "SAFE", "Category": "Colors", "Technique": "Check color",
+        "Risk Level": "HIGH", "Severity Score": 2, "CVSS Score": 0,
+    })
+    app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"))
+    before = stored_rows.head(1).assign(ID="color")
+    after = before.assign(Verdict="SAFE", **{"Severity Score": 0})
+    app.session_state["scan_df"] = before
+    app.session_state["hardened_prompt"] = "First draft"
+    app.session_state["after_df"] = after
+    app.session_state["delta"] = compute_delta(before, after)
+    app.session_state["chat_history"] = [{"role": "user", "content": "Previous question"}]
+    app.session_state["scan_history"] = [{"label": "Previous run", "ts": "12:00:00", "score": 22,
+                                          "grade": "F", "vuln_rt": 100, "avg_sev": 4}]
+    return app, models.generate_content
+
+
+def click_button(app, label):
+    next(button for button in app.button if label in button.label).click().run(timeout=30)
+    assert not app.exception
+
+
+@pytest.mark.parametrize("sample", [False, True])
+def test_replacing_results_keeps_only_session_history(session_app, downloads, sample):
+    app, _ = session_app
+    app.session_state["tree_results"] = [{"attack_id": "old", "max_severity": 0,
+                                           "nodes": [], "breach_depth": None}]
+    app.session_state["repro_df"] = pd.DataFrame([{
+        "ID": "old", "Technique": "Example", "Majority Verdict": "SAFE", "Consistency (%)": 100,
+        "Stable": True, "Verdicts": "SAFE", "Severity Mean": 0, "Severity StdDev": 0,
+        "Avg Confidence": 80, "Risk Flag": "Low",
+    }])
+    if sample:
+        app.session_state["scan_df"] = None
+    app.run(timeout=30)
+    assert not app.exception
+    if not sample:
+        click_button(app, "Generate PDF")
+        assert "📥 Download PDF" in downloads
+        assert {"Trees Run", "Attacks Tested"} <= {metric.label for metric in app.metric}
+        assert any(md.value == "Previous question" for md in app.markdown)
+    downloads.clear()
+    click_button(app, "Load Sample Results" if sample else "Launch Scan")
+
+    assert [entry["label"] for entry in app.session_state["scan_history"]] == [
+        "Previous run", "Sample Scan" if sample else "Scan #2"]
+    assert any("SCANS · 2" in md.value for md in app.markdown)
+    assert not app.session_state["chat_history"]
+    assert not any(md.value == "Previous question" for md in app.markdown)
+    assert not {"Trees Run", "Attacks Tested"} & {metric.label for metric in app.metric}
+    assert "📥 Download" not in downloads and "📥 Download PDF" not in downloads
+    assert json.loads(downloads["📥 JSON"])["delta"] is None
+    assert not any("Run After-Scan" in b.label for b in app.button)
+    assert not any(key in app.session_state for key in ("tree_results", "repro_df", "hardened_prompt"))
+
+
+def test_changed_prompt_retires_previous_comparison_and_pdf(session_app, downloads):
+    app, generate = session_app
+    app.run(timeout=30)
+    click_button(app, "Generate PDF")
+    assert json.loads(downloads["📥 JSON"])["delta"]["score_delta"] == 78
+    assert "📥 Download PDF" in downloads
+    downloads.clear()
+    generate.return_value = SimpleNamespace(text="Second draft")
+    click_button(app, "Generate Hardened Prompt")
+
+    assert downloads["📥 Download"] == b"Second draft"
+    assert app.session_state["after_df"] is None
+    assert any("no follow-up results" in caption.value for caption in app.caption)
+    assert json.loads(downloads["📥 JSON"])["delta"] is None
+    assert "📥 Download PDF" not in downloads
+    assert not any("Hardening comparison" in md.value for md in app.markdown)
+    assert not any(metric.label == "Score" for metric in app.metric)
+    assert any(md.value == "Previous question" for md in app.markdown)
+    click_button(app, "Generate PDF")
+    pdf = PdfReader(io.BytesIO(downloads["📥 Download PDF"]))
+    assert all("Hardening Delta" not in page.extract_text() for page in pdf.pages)
+    downloads.clear()
+    click_button(app, "Run After-Scan")
+    assert json.loads(downloads["📥 JSON"])["delta"]["score_delta"] == 74
+    assert "📥 Download PDF" not in downloads
+    assert any("Hardening comparison" in md.value for md in app.markdown)
+    assert not any("no follow-up results" in caption.value for caption in app.caption)
+    history = next(tab for tab in app.tabs if "History" in tab.label)
+    assert history.dataframe[0].value["label"].tolist() == ["Previous run", "After-Scan #2"]
+    assert any("SCANS · 2" in md.value for md in app.markdown)
+
+
+@pytest.mark.parametrize(("reply", "failed"), [
+    (" First draft ", False), ("  ", True), (RuntimeError("offline failure"), True),
+], ids=["unchanged", "blank", "exception"])
+def test_unchanged_or_failed_generation_preserves_current_comparison(session_app, downloads, reply, failed):
+    app, generate = session_app
+    app.run(timeout=30)
+    click_button(app, "Generate PDF")
+    previous_pdf = downloads["📥 Download PDF"]
+    downloads.clear()
+    if isinstance(reply, Exception):
+        generate.side_effect = reply
+    else:
+        generate.return_value = SimpleNamespace(text=reply)
+    click_button(app, "Generate Hardened Prompt")
+
+    assert bool(app.error) == failed
+    assert downloads["📥 Download"] == b"First draft"
+    assert downloads["📥 Download PDF"] == previous_pdf
+    assert json.loads(downloads["📥 JSON"])["delta"]["score_delta"] == 78
+
+
+def test_failed_first_generation_offers_no_draft_or_followup(session_app, downloads):
+    app, generate = session_app
+    for key in ("hardened_prompt", "after_df", "delta"):
+        del app.session_state[key]
+    generate.side_effect = RuntimeError("offline failure")
+    app.run(timeout=30)
+    click_button(app, "Generate Hardened Prompt")
+    assert any("RuntimeError" in error.value and "offline failure" not in error.value for error in app.error)
+    assert "📥 Download" not in downloads
+    assert not any("Run After-Scan" in b.label for b in app.button)
+
+
+@pytest.mark.parametrize("offline", [True, False], ids=["offline", "empty-selection"])
+def test_unavailable_followup_keeps_previous_results(monkeypatch, session_app, downloads, offline):
+    app, _ = session_app
+    if offline:
+        monkeypatch.setenv("GEMINI_API_KEY", "")
+    app.run(timeout=30)
+    if not offline:
+        next(m for m in app.sidebar.multiselect if m.label == "Categories").set_value([]).run(timeout=30)
+    assert not app.exception
+    assert next(b for b in app.button if "Run After-Scan" in b.label).disabled
+    assert downloads["📥 Download"] == b"First draft"
+    assert json.loads(downloads["📥 JSON"])["delta"]["score_delta"] == 78
 
 
 def test_downloaded_pdf_reflects_updated_korean_evidence(monkeypatch, downloads, stored_rows):
