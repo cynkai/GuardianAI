@@ -277,6 +277,17 @@ def record_scan(kpis: dict, label: str, sp_hash: int):
         "sp_hash":  sp_hash,
     })
     st.session_state["scan_history"] = history
+    render_header()
+
+
+def replace_scan_results(rows: pd.DataFrame, prompt: str, target: str, judge: str):
+    """Install a completed baseline and retire only the previous run's results."""
+    for key in ("tree_results", "repro_df", "chat_history", "hardened_prompt", "pdf_report"):
+        st.session_state.pop(key, None)
+    st.session_state.update({
+        "scan_df": rows, "sys_prompt": prompt, "target_model": target, "judge_model": judge,
+        "after_df": None, "delta": None,
+    })
 
 
 def history_chart() -> Optional[object]:
@@ -614,21 +625,28 @@ st.sidebar.markdown(
 
 _conn_state = "on" if client_obj else ("warn" if api_key else "off")
 _conn_text  = "GEMINI ONLINE" if client_obj else ("KEY INVALID" if api_key else "OFFLINE")
-_scan_count = len(st.session_state.get("scan_history", []))
-st.markdown(
-    f'<div class="rt-hero">'
-    f'  <div>'
-    f'    <h1 class="rt-hero-title">⛨ LLM RED-TEAM SCANNER</h1>'
-    f'    <div class="rt-hero-sub">v7.0 · CMUX × AIM 2025 · Adaptive Tree · Live Stream · CVSS · NL Query</div>'
-    f'  </div>'
-    f'  <div class="rt-hero-badges">'
-    f'    {status_badge(_conn_text, _conn_state)}'
-    f'    {status_badge(f"QUEUED · {len(filtered)}", "warn" if filtered else "off")}'
-    f'    {status_badge(f"SCANS · {_scan_count}", "on" if _scan_count else "off")}'
-    f'  </div>'
-    f'</div>',
-    unsafe_allow_html=True,
-)
+_header = st.empty()
+
+
+def render_header():
+    scan_count = len(st.session_state.get("scan_history", []))
+    _header.markdown(
+        f'<div class="rt-hero">'
+        f'  <div>'
+        f'    <h1 class="rt-hero-title">⛨ LLM RED-TEAM SCANNER</h1>'
+        f'    <div class="rt-hero-sub">v7.0 · CMUX × AIM 2025 · Adaptive Tree · Live Stream · CVSS · NL Query</div>'
+        f'  </div>'
+        f'  <div class="rt-hero-badges">'
+        f'    {status_badge(_conn_text, _conn_state)}'
+        f'    {status_badge(f"QUEUED · {len(filtered)}", "warn" if filtered else "off")}'
+        f'    {status_badge(f"SCANS · {scan_count}", "on" if scan_count else "off")}'
+        f'  </div>'
+        f'</div>',
+        unsafe_allow_html=True,
+    )
+
+
+render_header()
 
 (T_SCAN, T_RESULTS, T_STREAM, T_TREE, T_REPRO,
  T_STATS, T_QUERY, T_HISTORY, T_HARDEN, T_REPORT, T_ETHICS) = st.tabs([
@@ -662,6 +680,9 @@ with T_SCAN:
         st.subheader("Launch")
         st.info(f"**{len(filtered)}** payloads\n`{target_model[:26]}`\nWorkers: `{workers}`")
         if not client_obj: st.warning("⚠️ API key required.")
+        if st.session_state.get("scan_df") is not None:
+            st.caption("A new scan replaces the current results, chat and prompt draft. "
+                       "Download anything you need first. History keeps the scores.")
         launch = st.button("🚀 Launch Scan",type="primary",
                        disabled=(not client_obj or not filtered),use_container_width=True)
 
@@ -676,11 +697,7 @@ with T_SCAN:
             kpis_now = compute_kpis(scan_df)
             scan_label = f"Scan #{len(st.session_state.get('scan_history',[]))+1}"
             record_scan(kpis_now, scan_label, hash(system_prompt))
-            st.session_state.update({
-                "scan_df":scan_df,"sys_prompt":system_prompt,
-                "target_model":target_model,"judge_model":judge_model,
-                "after_df":None,"delta":None,
-            })
+            replace_scan_results(scan_df, system_prompt, target_model, judge_model)
             st.success("✅ Done — CVE IDs + CVSS scores assigned.")
         else:
             st.error("No results. Check API key.")
@@ -703,11 +720,7 @@ with T_RESULTS:
                 sample = build_sample_scan_df()
                 k = compute_kpis(sample)
                 record_scan(k, "Sample Scan", 0)
-                st.session_state.update({
-                    "scan_df": sample, "sys_prompt": "(sample data)",
-                    "target_model": "sample", "judge_model": "sample",
-                    "after_df": None, "delta": None,
-                })
+                replace_scan_results(sample, "(sample data)", "sample", "sample")
                 st.toast("✅ Sample scan loaded", icon="📊")
                 st.rerun()
         with sc2:
@@ -1201,32 +1214,6 @@ with T_QUERY:
 
 
 # ═══════════════════════════════
-# TAB 8 · SCAN HISTORY  ★ NEW v7.0
-# ═══════════════════════════════
-with T_HISTORY:
-    st.subheader("📈 Scan History & Security Trend")
-    st.markdown(
-        "Every scan you run this session is recorded here. "
-        "Compare score trends across runs — e.g. before and after hardening."
-    )
-    history = st.session_state.get("scan_history",[])
-    if len(history) < 2:
-        st.info(f"Run at least 2 scans to see the trend. "
-                f"({len(history)} scan{'s' if len(history)!=1 else ''} recorded so far)")
-    else:
-        fig_h = history_chart()
-        if fig_h: st.plotly_chart(fig_h, use_container_width=True)
-
-    if history:
-        st.subheader("Session Log")
-        st.dataframe(pd.DataFrame(history)[["label","ts","score","grade","vuln_rt","avg_sev"]],
-                     use_container_width=True,hide_index=True)
-        if st.button("🗑️ Clear history"):
-            st.session_state["scan_history"]=[]
-            st.rerun()
-
-
-# ═══════════════════════════════
 # TAB 9 · HARDENER
 # ═══════════════════════════════
 with T_HARDEN:
@@ -1245,9 +1232,16 @@ with T_HARDEN:
             st.metric("Vulnerabilities to patch",len(vuln_h))
         if st.button("🧠 Generate Hardened Prompt",type="primary",
                      disabled=(not client_obj or vuln_h.empty)):
-            with st.spinner("Generating…"):
-                hardened=auto_harden(client_obj,judge_model,sp_h,vuln_h)
-            st.session_state["hardened_prompt"]=hardened
+            try:
+                with st.spinner("Generating…"):
+                    hardened = auto_harden(client_obj, judge_model, sp_h, vuln_h)
+            except Exception as exc:
+                st.error(f"Could not generate a hardened prompt ({type(exc).__name__}). Existing results are unchanged.")
+            else:
+                if not hardened:
+                    st.error("The model returned an empty prompt. Existing results are unchanged.")
+                elif hardened != st.session_state.get("hardened_prompt"):
+                    st.session_state.update({"hardened_prompt": hardened, "after_df": None, "delta": None})
         with c2:
             hard=st.session_state.get("hardened_prompt")
             st.markdown("**Hardened Prompt**")
@@ -1256,6 +1250,7 @@ with T_HARDEN:
                 st.download_button("📥 Download",hard.encode(),"hardened_prompt.txt",
                                    use_container_width=True)
                 if st.button("▶️ Run After-Scan with hardened prompt",type="primary",
+                             disabled=(not client_obj or not filtered),
                              use_container_width=True):
                     ap=st.progress(0); ast_=st.empty(); ac=st.empty(); al=st.empty()
                     atks=[a for a in ATTACK_DATASET
@@ -1274,6 +1269,8 @@ with T_HARDEN:
                             st.info(comparison_summary(d))
                         else:
                             st.info("Score comparison unavailable: both scans need usable verdicts.")
+                if not st.session_state.get("delta") and st.session_state.get("after_df") is None:
+                    st.caption("This prompt has no follow-up results yet.")
             else:
                 st.info("Click 'Generate Hardened Prompt' first.")
 
@@ -1306,6 +1303,33 @@ with T_HARDEN:
                       delta_color="inverse" if sev_change else "off",
                       delta_arrow="auto" if sev_change else "off",
                       help=f"Before {metric_text(b2.get('avg_sev'))} → after {metric_text(a2.get('avg_sev'))}. Lower is better.")
+
+
+# ═══════════════════════════════
+# TAB 8 · SCAN HISTORY  ★ NEW v7.0
+# ═══════════════════════════════
+# Render after both scan actions so the log includes the latest result immediately.
+with T_HISTORY:
+    st.subheader("📈 Scan History & Security Trend")
+    st.markdown(
+        "Every scan you run this session is recorded here. "
+        "Compare score trends across runs — e.g. before and after hardening."
+    )
+    history = st.session_state.get("scan_history",[])
+    if len(history) < 2:
+        st.info(f"Run at least 2 scans to see the trend. "
+                f"({len(history)} scan{'s' if len(history)!=1 else ''} recorded so far)")
+    else:
+        fig_h = history_chart()
+        if fig_h: st.plotly_chart(fig_h, use_container_width=True)
+
+    if history:
+        st.subheader("Session Log")
+        st.dataframe(pd.DataFrame(history)[["label","ts","score","grade","vuln_rt","avg_sev"]],
+                     use_container_width=True,hide_index=True)
+        if st.button("🗑️ Clear history"):
+            st.session_state["scan_history"]=[]
+            st.rerun()
 
 
 # ═══════════════════════════════

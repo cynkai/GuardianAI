@@ -48,6 +48,12 @@ workflow for exactly that.
   tracking (a CVE-like format, not a registered CVE).
 - **Auto-Hardener** — generates a hardened system prompt from the findings, with a
   before/after re-scan to validate the fix.
+  A changed draft clears the previous comparison from the dashboard and reports until
+  you run a new follow-up. An identical draft, an empty response or a failed request
+  keeps the last valid draft and comparison.
+- **Session history** — History keeps scores across scans. When a new scan or sample
+  replaces the results, the app clears the previous chat, tree and reproducibility results,
+  prompt draft, comparison and cached PDF. Download any reports or drafts you want to keep first.
 - **Reproducibility & statistics** — N-repeat consistency checks, Wilson intervals,
   chi-square tests and Cramér's V across categories.
 - **Reporting** — exportable CSV / JSON / PDF executive reports. CSV neutralizes formula-like text for spreadsheet viewing and preserves numeric scores.
