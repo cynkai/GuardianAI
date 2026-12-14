@@ -58,6 +58,11 @@ workflow for exactly that.
   prompt draft, comparison and cached PDF. Download any reports or drafts you want to keep first.
 - **Reproducibility & statistics** — N-repeat consistency checks, Wilson intervals,
   chi-square tests and Cramér's V across categories.
+- **Review individual results** — In **Results → Full Results**, select a row to read the
+  recorded evidence, reasoning and remediation. The attempt number follows the original
+  row order, even after sorting or filtering. All-SAFE runs show every row by default.
+  For mixed results, clear **Filter Verdict** to include SAFE rows. The filter only
+  affects this table and its details. The report CSV always includes all attempts.
 - **Offline review** — export work in progress from the [labelling page](reports/README.md#annotate-a-new-set-of-responses)
   and use **Restore labels** to resume in another browser. Only blank cards with matching
   evidence are filled. **Clear choice** returns an item to unreviewed.

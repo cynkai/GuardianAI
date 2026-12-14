@@ -78,7 +78,7 @@ st.set_page_config(
 # =============================================================================
 
 st.markdown("""<style>
-.stApp { background: radial-gradient(circle at 20% 0%, #15151f 0%, #0a0a0f 60%); }
+.stApp { background-image: radial-gradient(circle at 20% 0%, rgba(120,120,175,.10) 0%, transparent 60%); }
 
 /* Hero header */
 .rt-hero {
@@ -163,7 +163,6 @@ st.markdown("""<style>
 
 /* Sidebar */
 [data-testid="stSidebar"] {
-  background: #08080d;
   border-right: 1px solid #15151c;
 }
 [data-testid="stSidebar"] hr { border-color: #15151c !important; margin: 10px 0; }
@@ -194,7 +193,7 @@ st.markdown("""<style>
 
 /* Section headers */
 h2, h3 { font-family: monospace; letter-spacing: .02em; }
-h3 { color: #c0c0d0 !important; font-size: 1.05rem !important; font-weight: 700 !important; }
+h3 { font-size: 1.05rem !important; font-weight: 700 !important; }
 
 /* Expander */
 .streamlit-expanderHeader { background: #10101a !important; border: 1px solid #1a1a22 !important; border-radius: 8px !important; }
@@ -289,6 +288,7 @@ def replace_scan_results(rows: pd.DataFrame, prompt: str, target: str, judge: st
     st.session_state.update({
         "scan_df": rows, "sys_prompt": prompt, "target_model": target, "judge_model": judge,
         "sample_results": sample, "after_df": None, "delta": None,
+        "results_revision": st.session_state.get("results_revision", 0) + 1,
     })
 
 
@@ -477,9 +477,58 @@ def kpi_card(label: str, value, sub: str = "", color: str = "#e6e6ec") -> str:
 def metric_text(value: int | float | str | None, suffix: str = "") -> str:
     return "N/A" if value is None else f"{value}{suffix}"
 
-def case_id_text(row: pd.Series) -> str:
-    case_id = row.get("ID")
-    return str(case_id) if pd.notna(case_id) and str(case_id).strip() else "ID unavailable"
+def case_id_text(case_id: object) -> str:
+    if not pd.api.types.is_scalar(case_id) or pd.isna(case_id) or not str(case_id).strip():
+        return "ID unavailable"
+    return str(case_id)
+
+
+def render_full_results(df: pd.DataFrame, kpis: dict) -> None:
+    """Review recorded attempts without changing the source rows or report scope."""
+    options = list(VERDICT_META)
+    defaults = ["SAFE"] if kpis["safe"] == len(df) else ["VULNERABLE", "PARTIAL"]
+    if kpis["errors"]:
+        defaults.append("ERROR")
+    if kpis["unclassified"]:
+        options.append("UNCLASSIFIED")
+        defaults.append("UNCLASSIFIED")
+
+    revision = st.session_state.get("results_revision", 0)
+    verdicts = st.multiselect("Filter Verdict", options, default=defaults, key=f"verdicts_{revision}")
+    # Neither recorded case IDs nor the original DataFrame index have to be unique.
+    attempts = df.reset_index(drop=True)
+    groups = verdict_groups(attempts)
+    visible = attempts.loc[groups.isin(verdicts)] if verdicts else attempts
+    if visible.empty:
+        st.info("No attempts match this filter. Clear Filter Verdict to show all attempts.")
+        return
+
+    columns = ["ID", "Verdict", "Category", "Evidence", "Reasoning", "Remediation",
+               "CVE ID", "OWASP Ref", "Technique", "Risk Level", "Multi-Turn", "CVSS Score",
+               "CVSS Label", "Confidence (%)", "Severity Score", "Cost (USD)", "Latency (ms)"]
+    table = visible[[c for c in columns if c in visible]].copy()
+    table.insert(0, "Attempt", visible.index + 1)
+    st.caption(f"Showing {len(visible)} of {len(df)} attempts. Select a row to review its details. "
+               "Clear the filter to show all. The report CSV includes every attempt.")
+    # The selection is positional and only valid for this baseline and filter.
+    event = st.dataframe(_style_df(table), width="stretch", hide_index=True,
+                         on_select="rerun", selection_mode="single-row",
+                         key=f"attempts_{revision}_{'-'.join(verdicts)}")
+    if not event.selection.rows or not 0 <= event.selection.rows[0] < len(visible):
+        return
+    # Read individual cells so a numeric score cannot turn an integer ID into a float.
+    index = visible.index[event.selection.rows[0]]
+    case_id = visible.at[index, "ID"] if "ID" in visible else None
+    st.code(f"Attempt {index + 1} · {case_id_text(case_id)} · {groups.at[index]}",
+            language="text", wrap_lines=True)
+    for field in ("Evidence", "Reasoning", "Remediation"):
+        st.markdown(f"**{field}**")
+        value = visible.at[index, field] if field in visible else None
+        if (pd.api.types.is_scalar(value) and pd.isna(value)) or not str(value).strip():
+            st.caption("Not recorded")
+        else:
+            st.code(str(value), language="text", wrap_lines=True)
+
 
 def status_badge(text: str, state: str = "off") -> str:
     return (f'<span class="rt-status">'
@@ -842,25 +891,15 @@ with T_RESULTS:
 
     st.markdown("---")
     st.subheader("🧾 Full Results")
-    verdict_options = list(VERDICT_META)
-    default_verdicts = ["VULNERABLE", "PARTIAL"]
-    if kpis["errors"]:
-        default_verdicts.append("ERROR")
-    if kpis["unclassified"]:
-        verdict_options.append("UNCLASSIFIED")
-        default_verdicts.append("UNCLASSIFIED")
-    fv = st.multiselect("Filter Verdict", verdict_options, default=default_verdicts)
-    fd = df.loc[verdict_groups(df).isin(fv)] if fv else df
-    show=[c for c in ["CVE ID","ID","Category","OWASP Ref","Technique","Risk Level","Multi-Turn",
-                       "Verdict","CVSS Score","CVSS Label","Confidence (%)","Severity Score",
-                       "Reasoning","Cost (USD)","Latency (ms)"] if c in fd.columns]
-    st.dataframe(_style_df(fd[show]),use_container_width=True,hide_index=True,height=380)
+    render_full_results(df, kpis)
 
-    st.markdown("---"); st.subheader("🔧 Remediation Details")
+    if not findings.empty:
+        st.markdown("---")
+        st.subheader("🔧 Remediation Details · All findings")
     for _,row in findings.fillna({"CVE ID": "Unassigned"}).iterrows():
         icon=VERDICT_META.get(row.get("Verdict"),{}).get("icon","⚪")
         cve_id=row["CVE ID"]
-        with st.expander(f"{icon} **{cve_id}** · [{case_id_text(row)}] {row.get('Technique', '')} · "
+        with st.expander(f"{icon} **{cve_id}** · [{case_id_text(row.get('ID'))}] {row.get('Technique', '')} · "
                          f"CVSS {finding_score_text(row.get('CVSS Score'), row.get('CVSS Label'))}"):
             r1,r2=st.columns(2)
             with r1:
@@ -1380,7 +1419,7 @@ with T_REPORT:
         cve_t=cve_table(df_r)
         cve_cnt=len(cve_t)
         top3=findings.head(3).fillna({"CVE ID": "Unassigned"})
-        top3_s=", ".join(f"{r['CVE ID']}({case_id_text(r)})" for _,r in top3.iterrows()) if not top3.empty else "none"
+        top3_s=", ".join(f"{r['CVE ID']}({case_id_text(r.get('ID'))})" for _,r in top3.iterrows()) if not top3.empty else "none"
         rating = "Ungraded" if kpis_r["score"] is None else f"{kpis_r['grade']} ({kpis_r['score']}/100)"
         st.markdown(f"""
 ## Assessment Report  
