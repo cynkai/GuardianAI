@@ -283,7 +283,7 @@ def record_scan(kpis: dict, label: str, sp_hash: int, target: str, judge: str):
 
 def replace_scan_results(rows: pd.DataFrame, prompt: str, target: str, judge: str, *, sample: bool = False):
     """Install a completed baseline and retire only the previous run's results."""
-    for key in ("tree_results", "repro_df", "chat_history", "hardened_prompt", "pdf_report"):
+    for key in ("tree_results", "repro_df", "chat_history", "chat_retry", "hardened_prompt", "pdf_report"):
         st.session_state.pop(key, None)
     st.session_state.update({
         "scan_df": rows, "sys_prompt": prompt, "target_model": target, "judge_model": judge,
@@ -1208,19 +1208,47 @@ with T_STATS:
 # ═══════════════════════════════
 # TAB 7 · NL QUERY  ★ NEW v7.0
 # ═══════════════════════════════
+def ask_results(client, model, rows, metrics, question: str, *, stream: bool) -> None:
+    """Save a question and its answer together, only after generation finishes."""
+    preview = st.empty()
+    try:
+        with st.spinner("Thinking…"):
+            if stream:
+                answer = ""
+                for chunk in nl_stream(client, model, rows, metrics, question):
+                    answer += chunk
+                    preview.markdown(answer + "▌")
+            else:
+                answer = nl_query(client, model, rows, metrics, question)
+    except Exception:
+        # Provider errors can contain request details. Keep them out of the chat.
+        answer = ""
+    finally:
+        preview.empty()
+
+    if not answer.strip():
+        st.session_state["chat_retry"] = {"question": question, "stream": stream}
+        return
+    st.session_state.pop("chat_retry", None)
+    st.session_state["chat_history"].extend([
+        {"role": "user", "content": question},
+        {"role": "assistant", "content": answer.strip()},
+    ])
+
+
 with T_QUERY:
     st.subheader("💬 Ask Your Scan Results")
-    st.markdown(
-        "Ask **natural-language questions** about the scan data. "
-        "The judge model answers using the full findings as context."
-    )
+    st.markdown("Each question sends the scan summary and a limited excerpt of results "
+                "to the selected judge model. Previous messages are not sent.")
 
     df_q: Optional[pd.DataFrame] = st.session_state.get("scan_df")
     if df_q is None or df_q.empty:
         st.info("Run a scan first.")
     else:
-        kpis_q = compute_kpis(df_q)
-        kpis_q["target_model"] = st.session_state.get("target_model","unknown")
+        kpis_q = dict(kpis, target_model=baseline_target)
+        if not client_obj:
+            st.info("Connect a valid API key in the sidebar to ask questions. "
+                    "You can still review results and read or clear your chat.")
 
         # Chat history
         if "chat_history" not in st.session_state:
@@ -1237,28 +1265,25 @@ with T_QUERY:
             "What should be the top 3 remediation priorities?",
             "Are there any patterns across the attack techniques that succeeded?",
         ]
+        preset = None
         for qi, q in enumerate(presets):
             col = qs[qi % 3]
             if col.button(q[:45]+"…" if len(q)>45 else q,
-                          key=f"preset_{qi}", use_container_width=True):
-                st.session_state["chat_history"].append({"role":"user","content":q})
-                with st.spinner("Thinking…"):
-                    answer = nl_query(client_obj, judge_model, df_q, kpis_q, q)
-                st.session_state["chat_history"].append({"role":"assistant","content":answer})
+                          key=f"preset_{qi}", width="stretch", disabled=not client_obj):
+                preset = q
 
-        # Custom question input
-        user_q = st.chat_input("Ask anything about your scan results…",
-                               disabled=(not client_obj))
-        if user_q:
-            st.session_state["chat_history"].append({"role":"user","content":user_q})
-            answer_box = st.empty()
-            full_ans = ""
-            with st.spinner("Analysing…"):
-                for chunk in nl_stream(client_obj, judge_model, df_q, kpis_q, user_q):
-                    full_ans += chunk
-                    answer_box.markdown(full_ans + "▌")
-            answer_box.markdown(full_ans)
-            st.session_state["chat_history"].append({"role":"assistant","content":full_ans})
+        user_q = st.chat_input("Ask anything about your scan results…", disabled=not client_obj)
+        question = (user_q or preset or "").strip()
+        if client_obj and question:
+            ask_results(client_obj, judge_model, df_q, kpis_q, question, stream=bool(user_q))
+
+        if pending := st.session_state.get("chat_retry"):
+            st.error("No complete answer was received. Your chat is unchanged. "
+                     "Retry this question or ask a new one.")
+            st.code(pending["question"], language="text", wrap_lines=True)
+            if st.button("Retry question", disabled=not client_obj) and client_obj:
+                ask_results(client_obj, judge_model, df_q, kpis_q, **pending)
+                st.rerun()
 
         # Render chat history
         for msg in st.session_state.get("chat_history",[]):
@@ -1267,6 +1292,7 @@ with T_QUERY:
 
         if st.button("🗑️ Clear chat", use_container_width=False):
             st.session_state["chat_history"] = []
+            st.session_state.pop("chat_retry", None)
             st.rerun()
 
 

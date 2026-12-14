@@ -54,9 +54,11 @@ class _Models:
         stream = self._create(model, [{"role": "user", "content": str(contents)}], config,
                               stream=True)
         for chunk in stream:
-            delta = chunk.choices[0].delta.content if chunk.choices else None
-            if delta:
-                yield SimpleNamespace(text=delta)
+            if chunk.choices:
+                choice = chunk.choices[0]
+                # The final chunk may carry only the finish reason.
+                if choice.delta.content or choice.finish_reason:
+                    yield SimpleNamespace(text=choice.delta.content or "", candidates=[choice])
 
 
 class _Chat:

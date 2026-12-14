@@ -63,6 +63,12 @@ workflow for exactly that.
   row order, even after sorting or filtering. All-SAFE runs show every row by default.
   For mixed results, clear **Filter Verdict** to include SAFE rows. The filter only
   affects this table and its details. The report CSV always includes all attempts.
+- **Ask Results** — Each question sends the scan summary and a limited excerpt of
+  complete rows to the selected judge. Previous chat messages are excluded. You can
+  read or clear the chat offline. If a request fails or the answer is empty or cut
+  short, the last question stays available under **Retry question**. Retrying makes
+  a new request. Asking a new question, clearing the chat or replacing the results
+  discards the previous retry.
 - **Offline review** — export work in progress from the [labelling page](reports/README.md#annotate-a-new-set-of-responses)
   and use **Restore labels** to resume in another browser. Only blank cards with matching
   evidence are filled. **Clear choice** returns an item to unreviewed.
