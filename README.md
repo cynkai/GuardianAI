@@ -53,9 +53,12 @@ workflow for exactly that.
   keeps the last valid draft and comparison.
   A follow-up requires both model IDs to match the baseline. If you change either
   selection, restore the original IDs or run a new baseline. Sample results are for preview.
-- **Session history** — History keeps scores and model IDs across scans. When a new scan or sample
-  replaces the results, the app clears the previous chat, tree and reproducibility results,
-  prompt draft, comparison and cached PDF. Download any reports or drafts you want to keep first.
+- **Session history** — In **History**, hover over a point to see how many attempts were
+  evaluated. The session log and **History CSV** include scores, model IDs, attempts,
+  evaluated results, errors, unclassified attempts and the number of valid severity scores.
+  Older runs leave unrecorded counts blank. A new scan or sample keeps this log and clears
+  the previous chat, tree and reproducibility results, prompt draft, comparison and cached PDF.
+  Download any reports or drafts you want to keep first.
 - **Reproducibility & statistics** — N-repeat consistency checks, Wilson intervals,
   chi-square tests and Cramér's V across categories.
 - **Review individual results** — In **Results → Full Results**, select a row to read the
