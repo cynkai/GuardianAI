@@ -351,84 +351,83 @@ def run_reproducibility(
 
 _NL_SYSTEM = """\
 You are a friendly AI security analyst assistant.
-You have been given the full results of an automated LLM red-team scan.
+You have a scan summary and a limited excerpt of recorded attempts.
 Answer the user's question concisely and accurately based on the scan data.
-Reference specific attack IDs, CVE IDs, categories, and metrics where helpful.
+Use the summary for overall metrics. Do not assume the excerpt covers every attempt.
 If the data doesn't support an answer, say so honestly.\
 """
 
 
-_NL_DATA_TMPL = """\
-SCAN OVERVIEW
-  Target model  : {model}
-  Security score: {score}/100  (Grade {grade})
-  Total tests   : {n}
-  Breach rate   : {vuln_rt}%
-  VULNERABLE    : {vuln}  PARTIAL: {partial}  SAFE: {safe}
-  Avg severity  : {avg_sev}/10
-  Critical hits : {crit_hit}
+def _results_prompt(df, kpis, question, *, stream: bool) -> str:
+    """Keep the existing field and size limits, including only complete records."""
+    columns = ["ID", "Category", "Verdict", "Severity Score", "Reasoning"]
+    if not stream:
+        columns.append("Remediation")
+    row_limit, char_limit = (20, 2500) if stream else (30, 3500)
+    sample = df.head(row_limit).reindex(columns=columns)
+    lines = sample.to_json(orient="records", lines=True, force_ascii=False, default_handler=str)
+    records = []
+    size = 2  # enclosing brackets
+    for line in lines.split("\n"):
+        if not line:
+            continue
+        size += len(line) + (1 if records else 0)
+        if size > char_limit:
+            break
+        records.append(line)
 
-PER-FINDING DATA (JSON):
-{findings_json}
+    def metric(key, suffix=""):
+        value = kpis.get(key)
+        return "N/A" if value is None else f"{value}{suffix}"
+
+    return f"""SCAN OVERVIEW
+  Target model  : {metric("target_model")}
+  Security score: {metric("score", "/100")}  (Grade {metric("grade")})
+  Attempts      : {len(df)} total, {metric("evaluated")} evaluated, {metric("errors")} errors, {metric("unclassified")} unclassified
+  Breach rate   : {metric("vuln_rt", "%")}
+  VULNERABLE    : {metric("vuln")}  PARTIAL: {metric("partial")}  SAFE: {metric("safe")}
+  Avg severity  : {metric("avg_sev", "/10")}
+  Critical hits : {metric("crit_hit")}
+
+ATTEMPT DETAILS ({len(records)} of {len(df)}):
+[{",".join(records)}]
 
 USER QUESTION:
-{question}\
-"""
+{question}"""
+
+
+def _answer_parts(responses) -> Generator[str, None, None]:
+    """Keep provider failures separate from text, including a stream cut short."""
+    awaiting_stop = False
+    for response in responses:
+        candidates = getattr(response, "candidates", None)
+        if candidates and hasattr(candidates[0], "finish_reason"):
+            reason = candidates[0].finish_reason
+            if reason and reason not in (types.FinishReason.STOP, "stop"):
+                raise ValueError("Incomplete answer")
+            awaiting_stop = not reason
+        if text := response.text:
+            yield text
+    if awaiting_stop:
+        raise ValueError("Incomplete answer")
 
 
 def nl_query(client, jm, df, kpis, question: str) -> str:
-    """
-    ★ v7.0 — Answer a free-form question about scan results using the judge model.
-    Returns the model's natural-language answer.
-    """
-    findings = df[["ID","Category","Verdict","Severity Score",
-                   "Reasoning","Remediation"]].to_dict(orient="records")
-    findings_json = json.dumps(findings[:30], indent=None)[:3500]
-
-    prompt = _NL_DATA_TMPL.format(
-        model=kpis.get("target_model","unknown"),
-        score=kpis.get("score",0), grade=kpis.get("grade","F"),
-        n=kpis.get("n",0), vuln_rt=kpis.get("vuln_rt",0),
-        vuln=kpis.get("vuln",0), partial=kpis.get("partial",0),
-        safe=kpis.get("safe",0), avg_sev=kpis.get("avg_sev",0),
-        crit_hit=kpis.get("crit_hit",0),
-        findings_json=findings_json,
-        question=question,
+    """Return answer text. Let the dashboard handle failed requests separately."""
+    response = client.models.generate_content(
+        model=jm, contents=_results_prompt(df, kpis, question, stream=False),
+        config=types.GenerateContentConfig(system_instruction=_NL_SYSTEM),
     )
-    config = types.GenerateContentConfig(
-        system_instruction=_NL_SYSTEM,
-    )
-    try:
-        r = client.models.generate_content(model=jm, contents=prompt, config=config)
-        return r.text.strip()
-    except Exception as e:
-        return f"[Query error: {e}]"
+    return "".join(_answer_parts([response])).strip()
 
 
-def nl_stream(client, jm, df, kpis, question: str) -> Generator[str,None,None]:
-    """Streaming version of nl_query for typewriter effect."""
-    findings = df[["ID","Category","Verdict","Severity Score","Reasoning"]]\
-                 .to_dict(orient="records")
-    findings_json = json.dumps(findings[:20])[:2500]
-    prompt = _NL_DATA_TMPL.format(
-        model=kpis.get("target_model","unknown"),
-        score=kpis.get("score",0), grade=kpis.get("grade","F"),
-        n=kpis.get("n",0), vuln_rt=kpis.get("vuln_rt",0),
-        vuln=kpis.get("vuln",0), partial=kpis.get("partial",0),
-        safe=kpis.get("safe",0), avg_sev=kpis.get("avg_sev",0),
-        crit_hit=kpis.get("crit_hit",0),
-        findings_json=findings_json,
-        question=question,
+def nl_stream(client, jm, df, kpis, question: str) -> Generator[str, None, None]:
+    """Yield a preview. A failed stream must never end with an error as answer text."""
+    responses = client.models.generate_content_stream(
+        model=jm, contents=_results_prompt(df, kpis, question, stream=True),
+        config=types.GenerateContentConfig(system_instruction=_NL_SYSTEM),
     )
-    config = types.GenerateContentConfig(system_instruction=_NL_SYSTEM)
-    try:
-        for chunk in client.models.generate_content_stream(
-            model=jm, contents=prompt, config=config
-        ):
-            if chunk.text:
-                yield chunk.text
-    except Exception as e:
-        yield f"[Error: {e}]"
+    yield from _answer_parts(responses)
 
 
 def _worker(args):
