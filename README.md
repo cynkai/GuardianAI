@@ -58,6 +58,9 @@ workflow for exactly that.
   prompt draft, comparison and cached PDF. Download any reports or drafts you want to keep first.
 - **Reproducibility & statistics** — N-repeat consistency checks, Wilson intervals,
   chi-square tests and Cramér's V across categories.
+- **Offline review** — export work in progress from the [labelling page](reports/README.md#annotate-a-new-set-of-responses)
+  and use **Restore labels** to resume in another browser. Only blank cards with matching
+  evidence are filled. **Clear choice** returns an item to unreviewed.
 - **Reporting** — exportable CSV / JSON / PDF executive reports. CSV neutralizes formula-like text for spreadsheet viewing and preserves numeric scores.
   The dashboard and PDF use the recorded target and judge IDs. Missing IDs appear as
   `Not recorded` and as `null` in the dashboard JSON fields `target` and `judge`.

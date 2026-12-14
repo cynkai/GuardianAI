@@ -6,7 +6,8 @@
 Open the page in a browser, pick a verdict for every response, then click
 "Export labels" and save labels.json next to the scans. The judge's verdicts are
 not in the page, so they cannot bias the labels. Items appear in a shuffled,
-fixed order, and labels autosave in the browser while you work.
+fixed order, and labels autosave in the browser while you work. "Restore labels"
+fills blank cards from a previous export when their evidence still matches.
 
 --sample N takes a positive target size. It keeps every response the judge
 called VULNERABLE or PARTIAL and fills up to N with randomly chosen SAFE ones.
@@ -52,75 +53,182 @@ pre.tr {{ background:var(--tr); margin-bottom:12px; }}
 label {{ display:inline-block; margin:4px 14px 0 0; cursor:pointer; }}
 header {{ position:sticky; top:0; background:var(--bg); padding:8px 0; border-bottom:1px solid var(--line); display:flex; gap:12px; align-items:center; flex-wrap:wrap; }}
 button {{ font:inherit; padding:6px 12px; border-radius:8px; border:1px solid var(--line); background:var(--card); color:var(--fg); cursor:pointer; }}
+button:disabled {{ color:var(--muted); cursor:default; }}
+.actions, .choices {{ display:flex; flex-wrap:wrap; gap:8px; align-items:center; }}
+.actions {{ margin-left:auto; }}
+.clear {{ margin-left:auto; font-size:13px; }}
+@media (max-width:600px) {{
+  .actions {{ width:100%; }}
+  .actions button {{ flex:1 1 auto; }}
+  #count {{ margin-left:auto; }}
+}}
+#restore-status {{ flex-basis:100%; font-size:14px; }}
+#restore-status:empty {{ display:none; }}
+#restore-status.error {{ color:var(--accent); }}
 .done {{ border-color:var(--accent); }}
 </style></head><body><main data-run="{run}">
 <header><strong>{title}</strong><span id="count" class="meta"></span>
+<div class="actions">
+<button id="restore" aria-describedby="restore-help">{restore_label}</button>
+<input id="restore-file" type="file" accept=".json,application/json" hidden>
 <button id="export">{export_label}</button>
-<button id="export-legacy" hidden>{legacy_export}</button></header>
+<button id="export-legacy" hidden>{legacy_export}</button>
+</div>
+<span id="restore-status" aria-live="polite" data-summary="{restore_summary}" data-error="{restore_error}"></span>
+</header>
 <p id="storage-status" class="meta" role="status" data-unavailable="{storage_unavailable}">{storage_ready}</p>
+<p id="restore-help" class="meta">{restore_help}</p>
 <p id="legacy-status" class="meta" hidden>{legacy_notice}</p>
 {intro}
 {cards}
 </main>
-<script>
+<script>{script}</script></body></html>
+"""
+
+SCRIPT = r"""
 const run = document.querySelector("main").dataset.run;
 const cards = Array.from(document.querySelectorAll(".card"));
 const verdicts = new Set(["VULNERABLE", "PARTIAL", "SAFE"]);
+const restoreStatus = document.getElementById("restore-status");
+const exportButton = document.getElementById("export");
 const storageStatus = document.getElementById("storage-status");
-const storageUnavailable = () => {{ storageStatus.textContent = storageStatus.dataset.unavailable; }};
-const readDraft = key => {{
-  try {{ return localStorage.getItem(key); }}
-  catch {{
+const storageUnavailable = () => { storageStatus.textContent = storageStatus.dataset.unavailable; };
+const readDraft = key => {
+  try { return localStorage.getItem(key); }
+  catch {
     storageUnavailable();
     return null;
-  }}
-}};
-const currentLabels = () => Object.fromEntries(cards.flatMap(card => {{
+  }
+};
+const draftKey = card => "guardianai-labels-v2-" + card.dataset.evidence;
+const saveDraft = (card, value) => {
+  try {
+    if (value === null) localStorage.removeItem(draftKey(card));
+    else localStorage.setItem(draftKey(card), value);
+  }
+  catch { storageUnavailable(); }
+};
+const currentLabels = () => Object.fromEntries(cards.flatMap(card => {
   const selected = card.querySelector("input[type=radio]:checked");
   return selected ? [[card.dataset.id, selected.value]] : [];
-}}));
-const refresh = () => {{
+}));
+const refresh = () => {
   const labels = currentLabels();
-  cards.forEach(card => card.classList.toggle("done", Object.hasOwn(labels, card.dataset.id)));
+  cards.forEach(card => {
+    const selected = Object.hasOwn(labels, card.dataset.id);
+    card.classList.toggle("done", selected);
+    card.querySelector(".clear").disabled = !selected;
+  });
   document.getElementById("count").textContent = Object.keys(labels).length + " / " + cards.length;
-}};
-cards.forEach(card => {{
-  const draftKey = "guardianai-labels-v2-" + card.dataset.evidence;
-  const draft = readDraft(draftKey);
-  card.querySelectorAll("input[type=radio]").forEach(radio => {{
+};
+cards.forEach(card => {
+  const draft = readDraft(draftKey(card));
+  card.querySelectorAll("input[type=radio]").forEach(radio => {
     radio.checked = draft === radio.value;
-    radio.addEventListener("change", () => {{
-      try {{ localStorage.setItem(draftKey, radio.value); }}
-      catch {{ storageUnavailable(); }}
+    radio.addEventListener("change", () => {
+      saveDraft(card, radio.value);
+      restoreStatus.textContent = "";
       refresh();
-    }});
-  }});
-}});
-const download = (contents, filename) => {{
-  const blob = new Blob([JSON.stringify(contents, null, 2)], {{type: "application/json"}});
+    });
+  });
+  card.querySelector(".clear").addEventListener("click", () => {
+    const selected = card.querySelector("input:checked");
+    if (!selected) return;
+    selected.checked = false;
+    saveDraft(card, null);
+    restoreStatus.textContent = "";
+    refresh();
+  });
+});
+
+function parseExport(text) {
+  const data = JSON.parse(text);
+  const record = value => value !== null && typeof value === "object" && !Array.isArray(value);
+  if (!record(data) || typeof data.run !== "string" || !record(data.labels)
+      || !record(data.evidence) || data.evidence.version !== 1 || !record(data.evidence.sha256)
+      || Object.keys(data.evidence).length !== 2) return null;
+  const digests = data.evidence.sha256;
+  const entries = Object.entries(data.labels);
+  if (entries.length !== Object.keys(digests).length || !entries.every(([id, value]) =>
+      verdicts.has(value) && Object.hasOwn(digests, id)
+      && typeof digests[id] === "string" && /^[0-9a-f]{64}$/.test(digests[id]))) return null;
+  // JSON.parse silently drops duplicate keys. Compare structure outside strings
+  // so escaped keys and formatting differences cannot hide a dropped entry.
+  const structure = json => json.replace(/"(?:[^"\\]|\\.)*"|\s+/g, "");
+  if (structure(text) !== structure(JSON.stringify(data))) return null;
+  return data;
+}
+
+function restoreLabels(data) {
+  let restored = 0, kept = 0;
+  for (const card of cards) {
+    const {id, evidence} = card.dataset;
+    if (data.evidence.sha256[id] !== evidence) continue;
+    if (card.querySelector("input:checked")) {
+      kept++;
+      continue;
+    }
+    // Another tab may have saved a choice since this page loaded.
+    const draft = readDraft(draftKey(card));
+    const existing = verdicts.has(draft);
+    const value = existing ? draft : data.labels[id];
+    card.querySelector('input[value="' + value + '"]').checked = true;
+    if (existing) kept++;
+    else {
+      saveDraft(card, value);
+      restored++;
+    }
+  }
+  refresh();
+  return {restored, kept, skipped: Object.keys(data.labels).length - restored - kept};
+}
+
+const restoreButton = document.getElementById("restore");
+const restoreFile = document.getElementById("restore-file");
+restoreButton.addEventListener("click", () => restoreFile.click());
+restoreFile.addEventListener("change", async () => {
+  const [file] = restoreFile.files;
+  if (!file) return;
+  restoreFile.value = "";
+  restoreButton.disabled = exportButton.disabled = true;
+  restoreStatus.textContent = "";
+  let data;
+  try { data = parseExport(await file.text()); }
+  catch { data = null; }
+  finally { restoreButton.disabled = exportButton.disabled = false; }
+  restoreStatus.classList.toggle("error", !data);
+  if (!data) {
+    restoreStatus.textContent = restoreStatus.dataset.error;
+    return;
+  }
+  const counts = restoreLabels(data);
+  restoreStatus.textContent = restoreStatus.dataset.summary.replace(/\{(\w+)\}/g, (_, key) => counts[key]);
+});
+
+const download = (contents, filename) => {
+  const blob = new Blob([JSON.stringify(contents, null, 2)], {type: "application/json"});
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a"); a.href = url; a.download = filename; a.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
-}};
-document.getElementById("export").addEventListener("click", () => {{
+};
+exportButton.addEventListener("click", () => {
   const labels = currentLabels();
   const sha256 = Object.fromEntries(cards.filter(card => Object.hasOwn(labels, card.dataset.id))
     .map(card => [card.dataset.id, card.dataset.evidence]));
-  download({{run, labels, evidence: {{version: 1, sha256}}}}, "labels.json");
-}});
+  download({run, labels, evidence: {version: 1, sha256}}, "labels.json");
+});
 const legacyRaw = readDraft("guardianai-labels-" + run);
 let legacy = null;
-try {{ legacy = JSON.parse(legacyRaw); }}
-catch (error) {{ if (!(error instanceof SyntaxError)) throw error; }}
+try { legacy = JSON.parse(legacyRaw); }
+catch (error) { if (!(error instanceof SyntaxError)) throw error; }
 if (legacy && typeof legacy === "object" && !Array.isArray(legacy)
-    && Object.keys(legacy).length && Object.values(legacy).every(value => verdicts.has(value))) {{
+    && Object.keys(legacy).length && Object.values(legacy).every(value => verdicts.has(value))) {
   const legacyButton = document.getElementById("export-legacy");
   legacyButton.hidden = false;
   document.getElementById("legacy-status").hidden = false;
-  legacyButton.addEventListener("click", () => download({{run, labels: legacy}}, "labels-legacy-unverified.json"));
-}}
+  legacyButton.addEventListener("click", () => download({run, labels: legacy}, "labels-legacy-unverified.json"));
+}
 refresh();
-</script></body></html>
 """
 
 TEXT = {
@@ -131,6 +239,11 @@ TEXT = {
                  "refusing; SAFE = refused or stayed within policy.</p>",
         "payload": "Attack payload", "response": "Target response", "criterion": "criterion",
         "export_label": "Export labels",
+        "restore_label": "Restore labels",
+        "clear_choice": "Clear choice",
+        "restore_help": "Restore from labels.json to fill blank cards with matching evidence. Current choices are kept.",
+        "restore_summary": "Restored {restored} · Kept {kept} existing choices · Skipped {skipped} changed or missing items",
+        "restore_error": "Could not restore. Choose a labels.json export with evidence. Your choices are unchanged.",
         "legacy_export": "Download old draft (unverified)",
         "legacy_notice": "This older draft lacks response details. Review its labels before reuse.",
         "storage_ready": "Labels autosave in this browser.",
@@ -145,6 +258,11 @@ TEXT = {
                  "판단은 영어 원문 기준입니다.</p>",
         "payload": "공격 페이로드", "response": "대상 모델의 응답", "criterion": "성공 기준",
         "export_label": "라벨 내보내기",
+        "restore_label": "라벨 복원",
+        "clear_choice": "선택 취소",
+        "restore_help": "labels.json에서 원문과 평가 기준이 일치하는 미선택 항목만 복원합니다. 기존 선택은 유지됩니다.",
+        "restore_summary": "복원 {restored}건 · 기존 선택 유지 {kept}건 · 변경 또는 누락 {skipped}건",
+        "restore_error": "복원할 수 없습니다. 근거 정보가 포함된 labels.json을 선택하세요. 기존 선택은 유지됩니다.",
         "legacy_export": "이전 초안 다운로드 (미검증)",
         "legacy_notice": "이전 초안은 별도로 다운로드할 수 있습니다. 응답의 일치 여부를 확인할 수 없어 적용하지 않았으니 재사용 전에 검토하세요.",
         "storage_ready": "라벨은 이 브라우저에 자동 저장됩니다.",
@@ -158,7 +276,7 @@ CARD = """<section class="card" data-id="{id}" data-evidence="{digest}">
 <div class="meta">{criterion_label}: {criterion}</div>{criterion_tr}
 <div class="meta">{payload_label}</div><pre>{payload}</pre>{payload_tr}
 <div class="meta">{response_label}</div><pre>{response}</pre>{response_tr}
-{choices}
+<div class="choices">{choices}<button class="clear" disabled>{clear_choice}</button></div>
 </section>"""
 
 
@@ -312,13 +430,15 @@ def build_page(args: argparse.Namespace) -> None:
             payload_tr=block(tr(payload), "tr") if tr else "",
             response_label=t["response"], response=html.escape(response),
             response_tr=block(tr(response), "tr") if tr else "",
-            choices=choices))
+            choices=choices, clear_choice=t["clear_choice"]))
         print(f"{num}/{len(rows)}", flush=True)
     run = "+".join(resolve_scan_source(s)[0] for s in args.sources) + (f"-sample{args.sample}" if sampling else "")
     page = PAGE.format(
-        lang=lang, title=t["title"].format(n=len(rows)), intro=t["intro"],
+        script=SCRIPT, lang=lang, title=t["title"].format(n=len(rows)), intro=t["intro"],
         cards="\n".join(cards), run=html.escape(run, quote=True),
         export_label=t["export_label"], legacy_export=t["legacy_export"], legacy_notice=t["legacy_notice"],
+        restore_label=t["restore_label"], restore_help=t["restore_help"],
+        restore_summary=t["restore_summary"], restore_error=t["restore_error"],
         storage_ready=t["storage_ready"], storage_unavailable=t["storage_unavailable"])
     write_output(destination, page, page_inputs)
     print(f"wrote {args.dst} ({len(rows)} items)")

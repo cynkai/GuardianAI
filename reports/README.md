@@ -170,12 +170,21 @@ eligible pool is smaller. Sampling skips
 generation and preserves the previous page. The generator checks the selected
 items for response evidence before it starts translating or updates its cache.
 
-Open the generated page to label the responses. Regenerating at the same location
-restores choices for items with matching text and criteria. **Export labels** saves
-the selected responses on the current page, including work in progress. Each
-selected label includes a SHA-256 digest of its item key, catalog category,
-success criterion, prompt text and displayed response. When an older draft is
-available, the page offers a separate download for manual review.
+Open the generated page to label the responses. **Export labels** saves the current
+selections to `labels.json`, including work in progress. Each label includes a
+SHA-256 digest of its item key, catalog category, success criterion, prompt text
+and displayed response. Export before closing the page if autosave is unavailable.
+
+To resume in a fresh browser or recover a missing draft, choose **Restore labels**
+and open the exported file. The page reads it locally. Only blank cards with matching
+item keys and digests are filled. The page counts restored choices, existing choices
+kept, and changed or missing items skipped. **Clear choice** returns one card to
+unreviewed and excludes it from the next export.
+
+Malformed files and older exports without evidence leave the form untouched.
+An older draft stored in the browser is available as a separate download for
+manual review. If the page predates **Restore labels**, regenerate it from the
+original CSVs using the same run names.
 
 To compare a new export, give `judge_agreement.py` the original raw CSVs under
 the same run names. For every matched label, the tool re-creates the digest using
