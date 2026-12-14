@@ -403,6 +403,113 @@ def test_incomplete_archived_coverage_keeps_endpoints_and_exports(monkeypatch, d
     assert app.session_state["delta"]["score_delta"] == 78
 
 
+def results_tab(app):
+    assert not app.exception
+    return next(tab for tab in app.tabs if tab.label == "📊 Results")
+
+
+def select_attempt(app, position):
+    # AppTest exposes the table as read-only. Seed the same selection as a row click.
+    table = results_tab(app).dataframe[-1]
+    assert table.key and table.proto.selection_mode
+    app.session_state[table.key] = {"selection": {"rows": [position]}}
+    app.run(timeout=30)
+    return results_tab(app)
+
+
+def test_all_safe_results_are_visible_and_empty_filter_can_be_cleared(monkeypatch, downloads, stored_rows):
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"))
+    rows = stored_rows.head(2).assign(Verdict="SAFE", Evidence=["Blue", "Green"])
+    app.session_state["scan_df"] = rows
+    app.run(timeout=30)
+    results = results_tab(app)
+    assert results.multiselect[0].value == ["SAFE"]
+    assert results.dataframe[-1].value["Evidence"].tolist() == ["Blue", "Green"]
+    assert "Green" in [item.value for item in select_attempt(app, 1).code]
+    original_csv = downloads["📥 CSV"]
+
+    results_tab(app).multiselect[0].set_value(["ERROR"]).run(timeout=30)
+    empty = results_tab(app)
+    assert any("No attempts match" in message.value for message in empty.info)
+    assert not empty.dataframe and "Green" not in [item.value for item in empty.code]
+    empty.multiselect[0].set_value([]).run(timeout=30)
+    assert results_tab(app).dataframe[-1].value["ID"].tolist() == rows["ID"].tolist()
+    assert downloads["📥 CSV"] == original_csv
+
+
+def test_filtered_review_uses_original_attempt_positions_and_keeps_exports(monkeypatch, downloads):
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"))
+    rows = pd.DataFrame({
+        "ID": ["same", "same", None, "same"], "Verdict": ["SAFE", "ERROR", None, "PENDING"],
+        "Evidence": ["Blue", "Green", None, "분홍색\n**색상** <pink>"],
+        "Reasoning": ["One", "Two", "Three", "Four"],
+        "Remediation": ["First", "Second", "  ", "Fourth"],
+    }, index=[5, 5, 1, 5])
+    app.session_state["scan_df"] = rows
+    app.run(timeout=30)
+    results = results_tab(app)
+    table = results.dataframe[-1].value
+    assert table["Attempt"].tolist() == [2, 3, 4]
+    assert table["Remediation"].tolist() == ["Second", "  ", "Fourth"]
+    assert "Green" in [item.value for item in select_attempt(app, 0).code]
+    original_csv = downloads["📥 CSV"]
+    original_kpis = json.loads(downloads["📥 JSON"])["kpis"]
+
+    results_tab(app).multiselect[0].set_value(["UNCLASSIFIED"]).run(timeout=30)
+    filtered = results_tab(app)
+    assert filtered.dataframe[-1].value["Attempt"].tolist() == [3, 4]
+    assert not {"Green", "Three"} & {item.value for item in filtered.code}
+    detail = select_attempt(app, 1)
+    assert any("Attempt 4" in code.value and "UNCLASSIFIED" in code.value for code in detail.code)
+    assert {"분홍색\n**색상** <pink>", "Four", "Fourth"} <= {item.value for item in detail.code}
+    assert all("<pink>" not in md.value for md in detail.markdown)
+    missing = select_attempt(app, 0)
+    assert any("Attempt 3" in code.value and "ID unavailable" in code.value for code in missing.code)
+    assert "Three" in [item.value for item in missing.code]
+    assert sum(c.value == "Not recorded" for c in missing.caption) == 2
+    assert downloads["📥 CSV"] == original_csv
+    exported = csv.DictReader(io.StringIO(original_csv.decode()))
+    assert exported.fieldnames == list(rows.columns)
+    assert [row["Reasoning"] for row in exported] == rows["Reasoning"].tolist()
+    assert json.loads(downloads["📥 JSON"])["kpis"] == original_kpis
+    pd.testing.assert_frame_equal(app.session_state["scan_df"], rows)
+
+
+@pytest.mark.parametrize(("record", "heading"), [
+    ({"Evidence": "Blue"}, "ID unavailable · UNCLASSIFIED"),
+    ({"ID": ["A", "B"], "Verdict": "SAFE", "Evidence": "Blue"}, "ID unavailable · SAFE"),
+    ({"ID": 4321, "Evidence": 1.25}, "4321 · UNCLASSIFIED"),
+])
+def test_review_sparse_records_without_coercing_case_ids(monkeypatch, record, heading):
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"))
+    app.session_state["scan_df"] = pd.DataFrame([record])
+    app.run(timeout=30)
+    detail = select_attempt(app, 0)
+    assert {f"Attempt 1 · {heading}", str(record["Evidence"])} <= {item.value for item in detail.code}
+
+
+def test_new_results_reset_filter_and_selected_attempt(session_app, monkeypatch):
+    app, generate = session_app
+    monkeypatch.setattr(guardian.engine, "_worker", lambda args: {
+        "ID": "color", "Category": "Colors", "Verdict": "PARTIAL", "Severity Score": 1,
+        "Risk Level": "HIGH", "Technique": "Check color", "CVSS Score": 1, "Evidence": "New observation",
+    })
+    app.run(timeout=30)
+    results_tab(app).multiselect[0].set_value(["PARTIAL"]).run(timeout=30)
+    assert "Observation" in [item.value for item in select_attempt(app, 0).code]
+    click_button(app, "Launch Scan")
+    results = results_tab(app)
+    assert results.multiselect[0].value == ["VULNERABLE", "PARTIAL"]
+    assert not {"Observation", "New observation"} & {item.value for item in results.code}
+    selected = select_attempt(app, 0)
+    assert "New observation" in [item.value for item in selected.code]
+    assert sum(c.value == "Not recorded" for c in selected.caption) == 2
+    generate.assert_not_called()
+
+
 @pytest.mark.parametrize("verdicts", [
     ["PENDING", " ", None],
     ["SAFE", "ERROR", "PENDING", None],

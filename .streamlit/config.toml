@@ -6,3 +6,13 @@ address = "localhost"
 
 [browser]
 gatherUsageStats = false
+
+# Match the dashboard's dark panels even when the browser prefers light mode.
+[theme]
+base = "dark"
+backgroundColor = "#0a0a0f"
+secondaryBackgroundColor = "#191923"
+
+[theme.sidebar]
+backgroundColor = "#08080d"
+secondaryBackgroundColor = "#191923"
