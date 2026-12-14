@@ -175,16 +175,24 @@ selections to `labels.json`, including work in progress. Each label includes a
 SHA-256 digest of its item key, catalog category, success criterion, prompt text
 and displayed response. Export before closing the page if autosave is unavailable.
 
+Tabs sharing browser storage show the same choices for cards with matching digests.
+Edits, restores and clears update the other tabs' progress. If an edit conflicts
+with a newer saved choice, the page shows the saved choice and asks you to review
+it before trying again. Export also checks for changes. If autosave fails for a
+card, its edits stay in that tab and its export. Keep that tab open until you
+have saved the file. To update an older page, export your work and regenerate
+the HTML from the original CSVs using the same run names.
+
 To resume in a fresh browser or recover a missing draft, choose **Restore labels**
 and open the exported file. The page reads it locally. Only blank cards with matching
-item keys and digests are filled. The page counts restored choices, existing choices
-kept, and changed or missing items skipped. **Clear choice** returns one card to
-unreviewed and excludes it from the next export.
+item keys and digests are filled. The page counts restored, unchanged and skipped
+items. **Clear choice** returns one card to unreviewed and excludes it from the
+next export. If the page discovers a recent clear from another tab during restore,
+it leaves that card blank. Restore again to fill it from the file.
 
 Malformed files and older exports without evidence leave the form untouched.
 An older draft stored in the browser is available as a separate download for
-manual review. If the page predates **Restore labels**, regenerate it from the
-original CSVs using the same run names.
+manual review.
 
 To compare a new export, give `judge_agreement.py` the original raw CSVs under
 the same run names. For every matched label, the tool re-creates the digest using

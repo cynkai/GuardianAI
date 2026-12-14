@@ -112,7 +112,7 @@ def test_restore_only_blank_unchanged_cards_without_storage(page, generate, tmp_
     page.goto(generate([("C-3", "Pink"), ("C-1", "Blue"), ("C-2", "Orange")], korean=True))
     page.locator('input[name$=":C-1"][value="SAFE"]').check()
     restore(page, saved, "복원 1건", button="라벨 복원")
-    assert "기존 선택 유지 1건" in page.locator("#restore-status").inner_text()
+    assert "현재 상태 유지 1건" in page.locator("#restore-status").inner_text()
     assert "자동 저장을 사용할 수 없습니다" in page.get_by_role("status").inner_text()
     assert page.locator("#count").inner_text() == "2 / 3"
     recovered = download(page, "라벨 내보내기")
@@ -142,6 +142,8 @@ def test_restore_skips_missing_items_and_changed_criteria(page, generate, tmp_pa
 
 
 def test_restore_preserves_newer_tab_choice_and_allows_clearing_one_card(page, generate, tmp_path):
+    # Exercise the read-before-restore fallback even when notifications are delayed.
+    page.add_init_script("window.addEventListener('storage', e => e.stopImmediatePropagation())")
     url = generate([("C-1", "Blue"), ("C-2", "Green")])
     page.goto(url)
     for radio in page.get_by_role("radio", name="PARTIAL", exact=True).all():
@@ -164,6 +166,117 @@ def test_restore_preserves_newer_tab_choice_and_allows_clearing_one_card(page, g
     remaining = download(page, "Export labels")
     assert remaining["labels"] == {'run & "A":C-1': "SAFE"}
     assert remaining["evidence"]["sha256"].keys() == remaining["labels"].keys()
+
+
+def test_tabs_follow_changes_and_clears_only_for_matching_evidence(page, generate):
+    page.goto(generate([("C-1", "Blue"), ("C-2", "Green"), ("C-3", "Pink")]))
+    page.locator('input[name$=":C-1"][value="PARTIAL"]').check()
+    other = page.context.new_page()
+    other.goto(generate([("C-1", "Blue"), ("C-2", "Orange"), ("C-3", "Pink")], korean=True))
+    other.locator('input[name$=":C-1"][value="SAFE"]').check()
+    other.locator('input[name$=":C-2"][value="SAFE"]').check()
+    other.locator('input[name$=":C-3"][value="PARTIAL"]').check()
+
+    expect(page.locator("#count")).to_contain_text("2 / 3")
+    assert page.locator(".card.done").count() == 2
+    assert page.locator('input[name$=":C-1"][value="SAFE"]').is_checked()
+    current = download(page, "Export labels")
+    assert current["labels"] == {'run & "A":C-1': "SAFE", 'run & "A":C-3': "PARTIAL"}
+    assert current["labels"].keys() == current["evidence"]["sha256"].keys()
+
+    page.locator(".card", has_text="Pink").get_by_role("button", name="Clear choice").click()
+    expect(other.locator("#count")).to_contain_text("2 / 3")
+    assert other.locator(".card", has_text="Pink").locator("button:disabled").count() == 1
+    assert download(other, "라벨 내보내기")["labels"] == {'run & "A":C-1': "SAFE", 'run & "A":C-2': "SAFE"}
+    other.evaluate("localStorage.clear()")
+    expect(page.locator("#count")).to_contain_text("0 / 3")
+    assert download(page, "Export labels")["labels"] == {}
+
+
+@pytest.mark.parametrize("action", ["clear", "edit", "export", "restore"])
+def test_missed_tab_change_does_not_erase_or_export_stale_choice(page, generate, tmp_path, action):
+    page.add_init_script("window.addEventListener('storage', e => e.stopImmediatePropagation())")
+    url = generate([("C-1", "Blue")])
+    page.goto(url)
+    page.get_by_role("radio", name="PARTIAL").check()
+    saved = tmp_path / "first.json"
+    saved.write_text(json.dumps(download(page, "Export labels")), encoding="utf-8")
+    other = page.context.new_page()
+    other.goto(url)
+    other.get_by_role("radio", name="SAFE").check()
+    latest = download(other, "Export labels")
+    assert page.get_by_role("radio", name="PARTIAL").is_checked()
+
+    if action == "clear":
+        page.get_by_role("button", name="Clear choice").click()
+    elif action == "edit":
+        page.get_by_role("radio", name="VULNERABLE").click()
+    elif action == "export":
+        assert download(page, "Export labels") == latest
+    else:
+        restore(page, saved, "Restored 0 · Kept 1")
+    assert page.get_by_role("radio", name="SAFE").is_checked()
+    if action in {"clear", "edit"}:
+        expect(page.locator("#restore-status")).to_contain_text("another tab")
+    other.reload()
+    assert download(other, "Export labels") == latest
+    page.get_by_role("button", name="Clear choice").click()
+    assert download(page, "Export labels")["labels"] == {}
+
+
+def test_restore_preserves_a_missed_clear_until_the_reviewer_retries(page, generate, tmp_path):
+    page.add_init_script("window.addEventListener('storage', e => e.stopImmediatePropagation())")
+    url = generate([("C-1", "Blue")], korean=True)
+    page.goto(url)
+    page.locator('input[value="PARTIAL"]').check()
+    saved = tmp_path / "saved.json"
+    saved.write_text(json.dumps(download(page, "라벨 내보내기")), encoding="utf-8")
+    other = page.context.new_page()
+    other.goto(url)
+    other.get_by_role("button", name="선택 취소").click()
+    assert page.locator("#count").inner_text() == "1 / 1"
+
+    restore(page, saved, "복원 0건 · 현재 상태 유지 1건", button="라벨 복원")
+    assert page.locator("#count").inner_text() == "0 / 1"
+    assert download(page, "라벨 내보내기")["labels"] == {}
+    assert other.evaluate("localStorage.length") == 0
+    restore(page, saved, "복원 1건", button="라벨 복원")
+    expect(other.locator("#count")).to_contain_text("1 / 1")
+    assert other.locator('input[value="PARTIAL"]').is_checked()
+
+
+def test_unsaved_edit_survives_another_tabs_writes_and_export(page, generate):
+    url = generate([("C-1", "Blue"), ("C-2", "Green")])
+    page.goto(url)
+    other = page.context.new_page()
+    other.goto(url)
+    page.evaluate("""() => {
+        Storage.prototype.setItem = () => { throw new DOMException("Full", "QuotaExceededError"); };
+    }""")
+    page.locator('input[name$=":C-1"][value="PARTIAL"]').check()
+    expect(page.get_by_role("status")).to_contain_text("autosave is unavailable")
+    other.locator('input[name$=":C-1"][value="SAFE"]').check()
+    other.locator('input[name$=":C-2"][value="SAFE"]').check()
+    expect(page.locator("#count")).to_contain_text("2 / 2")
+    assert download(page, "Export labels")["labels"] == {'run & "A":C-1': "PARTIAL", 'run & "A":C-2': "SAFE"}
+    page.locator(".card", has_text="Blue").get_by_role("button", name="Clear choice").click()
+    assert download(page, "Export labels")["labels"] == {'run & "A":C-2': "SAFE"}
+    other.reload()
+    assert download(other, "Export labels")["labels"] == {'run & "A":C-1': "SAFE", 'run & "A":C-2': "SAFE"}
+
+
+def test_failed_removal_keeps_the_card_blank_in_this_export(page, generate):
+    page.goto(generate([("C-1", "Blue")]))
+    page.get_by_role("radio", name="SAFE").check()
+    page.evaluate("""() => {
+        Storage.prototype.removeItem = () => { throw new DOMException("Read only", "SecurityError"); };
+    }""")
+    page.get_by_role("button", name="Clear choice").click()
+    expect(page.get_by_role("status")).to_contain_text("autosave is unavailable")
+    assert page.evaluate("localStorage.length") == 1
+    exported = download(page, "Export labels")
+    assert exported["labels"] == exported["evidence"]["sha256"] == {}
+    assert page.locator("#count").inner_text() == "0 / 1"
 
 
 @pytest.mark.parametrize("problem", [

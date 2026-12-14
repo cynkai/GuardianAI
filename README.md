@@ -61,6 +61,8 @@ workflow for exactly that.
 - **Offline review** — export work in progress from the [labelling page](reports/README.md#annotate-a-new-set-of-responses)
   and use **Restore labels** to resume in another browser. Only blank cards with matching
   evidence are filled. **Clear choice** returns an item to unreviewed.
+  Tabs that share browser storage reflect edits and cleared choices for matching cards.
+  If another tab changed a card before your edit, check the updated choice and try again.
 - **Reporting** — exportable CSV / JSON / PDF executive reports. CSV neutralizes formula-like text for spreadsheet viewing and preserves numeric scores.
   The dashboard and PDF use the recorded target and judge IDs. Missing IDs appear as
   `Not recorded` and as `null` in the dashboard JSON fields `target` and `judge`.
