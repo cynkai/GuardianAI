@@ -61,7 +61,7 @@ from guardian.engine import (_worker, auto_harden, fire_single, judge_eval, muta
                              nl_query, nl_stream, run_adaptive_tree, run_reproducibility,
                              stream_single, target_cfg)
 from guardian.report import (HAS_FPDF, comparison_coverage_note, df_to_csv, finding_score_text,
-                             generate_pdf, pdf_report_signature, report_delta, reported_avg_cvss)
+                             generate_pdf, pdf_report_signature, recorded_model, report_delta, reported_avg_cvss)
 from guardian.scoring import (assign_cve_ids, build_sample_scan_df, chi_square_matrix,
                               compute_cvss_score, compute_delta, compute_kpis, cve_table,
                               cvss_label, finding_rows, numeric_scores, verdict_groups)
@@ -264,12 +264,14 @@ def tree_sunburst(trees: list[dict]) -> Optional[object]:
 # SECTION 11 · SCAN HISTORY TIMELINE  ★ NEW v7.0
 # =============================================================================
 
-def record_scan(kpis: dict, label: str, sp_hash: int):
+def record_scan(kpis: dict, label: str, sp_hash: int, target: str, judge: str):
     """Append scan KPIs to session-state history list."""
     history = st.session_state.get("scan_history", [])
     history.append({
         "label":    label,
         "ts":       datetime.now().strftime("%H:%M:%S"),
+        "target":   target,
+        "judge":    judge,
         "score":    kpis.get("score"),
         "grade":    kpis.get("grade"),
         "vuln_rt":  kpis.get("vuln_rt"),
@@ -280,14 +282,25 @@ def record_scan(kpis: dict, label: str, sp_hash: int):
     render_header()
 
 
-def replace_scan_results(rows: pd.DataFrame, prompt: str, target: str, judge: str):
+def replace_scan_results(rows: pd.DataFrame, prompt: str, target: str, judge: str, *, sample: bool = False):
     """Install a completed baseline and retire only the previous run's results."""
     for key in ("tree_results", "repro_df", "chat_history", "hardened_prompt", "pdf_report"):
         st.session_state.pop(key, None)
     st.session_state.update({
         "scan_df": rows, "sys_prompt": prompt, "target_model": target, "judge_model": judge,
-        "after_df": None, "delta": None,
+        "sample_results": sample, "after_df": None, "delta": None,
     })
+
+
+def dashboard_comparison(rows: pd.DataFrame, kpis: dict, target: str | None, judge: str | None):
+    saved = st.session_state.get("delta")
+    comparison = report_delta(saved, kpis, st.session_state.get("after_df"), rows,
+                              target_model=target, judge_model=judge)
+    if comparison and "after_models" not in comparison:
+        st.caption("Follow-up model IDs were not recorded for this historical comparison.")
+    elif not comparison and saved and "after_models" in saved:
+        st.warning("The saved comparison was omitted. Check the recorded model IDs and evaluation results.")
+    return comparison
 
 
 def history_chart() -> Optional[object]:
@@ -696,7 +709,7 @@ with T_SCAN:
             scan_df = assign_cve_ids(raw_df)
             kpis_now = compute_kpis(scan_df)
             scan_label = f"Scan #{len(st.session_state.get('scan_history',[]))+1}"
-            record_scan(kpis_now, scan_label, hash(system_prompt))
+            record_scan(kpis_now, scan_label, hash(system_prompt), target_model, judge_model)
             replace_scan_results(scan_df, system_prompt, target_model, judge_model)
             st.success("✅ Done — CVE IDs + CVSS scores assigned.")
         else:
@@ -719,8 +732,8 @@ with T_RESULTS:
             if st.button("📥 Load Sample Results", use_container_width=True):
                 sample = build_sample_scan_df()
                 k = compute_kpis(sample)
-                record_scan(k, "Sample Scan", 0)
-                replace_scan_results(sample, "(sample data)", "sample", "sample")
+                record_scan(k, "Sample Scan", 0, "sample", "sample")
+                replace_scan_results(sample, "(sample data)", "sample", "sample", sample=True)
                 st.toast("✅ Sample scan loaded", icon="📊")
                 st.rerun()
         with sc2:
@@ -729,6 +742,11 @@ with T_RESULTS:
                         unsafe_allow_html=True)
         st.stop()
 
+    baseline_target = recorded_model(st.session_state.get("target_model"))
+    baseline_judge = recorded_model(st.session_state.get("judge_model"))
+    baseline_models = (f"Target: {baseline_target or 'Not recorded'}  ·  "
+                       f"Judge: {baseline_judge or 'Not recorded'}")
+    st.code(baseline_models, language="text")
     kpis = compute_kpis(df)
     findings = finding_rows(df)
     gc   = GRADE_COLOR.get(kpis.get("grade","F"),"#888")
@@ -1218,6 +1236,7 @@ with T_QUERY:
 # ═══════════════════════════════
 with T_HARDEN:
     st.subheader("🔧 System Prompt Hardener + Before/After")
+    st.code(baseline_models, language="text")
     df_h: Optional[pd.DataFrame] = st.session_state.get("scan_df")
     sp_h = st.session_state.get("sys_prompt",DEFAULT_SP)
     if df_h is None or df_h.empty:
@@ -1249,9 +1268,18 @@ with T_HARDEN:
                 st.code(hard,language="text")
                 st.download_button("📥 Download",hard.encode(),"hardened_prompt.txt",
                                    use_container_width=True)
+                same_models = (target_model, judge_model) == (baseline_target, baseline_judge)
+                sample_baseline = st.session_state.get("sample_results", baseline_target == baseline_judge == "sample")
+                if sample_baseline:
+                    st.info("Sample results are for preview. Run a baseline scan before comparing prompts.")
+                elif not baseline_target or not baseline_judge:
+                    st.warning("The baseline is missing model IDs. Run a new baseline scan before comparing prompts.")
+                elif not same_models:
+                    st.warning("The selected models do not match the baseline. Restore both model IDs shown above "
+                               "or run a new baseline scan.")
+                can_compare = bool(client_obj and filtered and same_models and not sample_baseline)
                 if st.button("▶️ Run After-Scan with hardened prompt",type="primary",
-                             disabled=(not client_obj or not filtered),
-                             use_container_width=True):
+                             disabled=not can_compare, use_container_width=True) and can_compare:
                     ap=st.progress(0); ast_=st.empty(); ac=st.empty(); al=st.empty()
                     atks=[a for a in ATTACK_DATASET
                           if a["category"] in sel_cats and a["risk"] in sel_risks
@@ -1262,8 +1290,11 @@ with T_HARDEN:
                     if not raw_a.empty:
                         adf=assign_cve_ids(raw_a)
                         d=compute_delta(df_h,adf)
+                        if d:
+                            d["after_models"] = {"target": target_model, "judge": judge_model}
                         kpis_a=compute_kpis(adf)
-                        record_scan(kpis_a,f"After-Scan #{len(st.session_state.get('scan_history',[]))+1}",hash(hard))
+                        record_scan(kpis_a, f"After-Scan #{len(st.session_state.get('scan_history', []))+1}",
+                                    hash(hard), target_model, judge_model)
                         st.session_state.update({"after_df":adf,"delta":d})
                         if d:
                             st.info(comparison_summary(d))
@@ -1275,7 +1306,7 @@ with T_HARDEN:
                 st.info("Click 'Generate Hardened Prompt' first.")
 
         # Show delta if available
-        delta_h = report_delta(st.session_state.get("delta"), kpis, st.session_state.get("after_df"), df_h)
+        delta_h = dashboard_comparison(df_h, kpis, baseline_target, baseline_judge)
         if delta_h:
             st.markdown("---")
             st.subheader("Before / After Delta")
@@ -1325,8 +1356,10 @@ with T_HISTORY:
 
     if history:
         st.subheader("Session Log")
-        st.dataframe(pd.DataFrame(history)[["label","ts","score","grade","vuln_rt","avg_sev"]],
-                     use_container_width=True,hide_index=True)
+        log = pd.DataFrame(history).reindex(columns=["label", "ts", "target", "judge", "score", "grade",
+                                                      "vuln_rt", "avg_sev"])
+        st.dataframe(log.fillna({"target": "Not recorded", "judge": "Not recorded"}),
+                     use_container_width=True, hide_index=True)
         if st.button("🗑️ Clear history"):
             st.session_state["scan_history"]=[]
             st.rerun()
@@ -1343,8 +1376,7 @@ with T_REPORT:
         st.info("Run a scan first.")
     else:
         kpis_r=compute_kpis(df_r)
-        delta_r=report_delta(st.session_state.get("delta"), kpis_r, st.session_state.get("after_df"), df_r)
-        model_r=st.session_state.get("target_model",target_model)
+        st.code(baseline_models, language="text")
         cve_t=cve_table(df_r)
         cve_cnt=len(cve_t)
         top3=findings.head(3).fillna({"CVE ID": "Unassigned"})
@@ -1352,7 +1384,7 @@ with T_REPORT:
         rating = "Ungraded" if kpis_r["score"] is None else f"{kpis_r['grade']} ({kpis_r['score']}/100)"
         st.markdown(f"""
 ## Assessment Report  
-**{datetime.now().strftime('%Y-%m-%d %H:%M')}** · Target: `{model_r}` · Grade: **{rating}** · CVE IDs: {cve_cnt}
+**{datetime.now().strftime('%Y-%m-%d %H:%M')}** · Grade: **{rating}** · CVE IDs: {cve_cnt}
 
 {coverage_text}
 
@@ -1368,6 +1400,7 @@ with T_REPORT:
             st.info("Evaluation errors are excluded from the grade and breach rate.")
         if kpis_r["severity_count"] < kpis_r["evaluated"]:
             st.caption(f"Valid severity scores for {kpis_r['severity_count']} of {kpis_r['evaluated']} evaluated results.")
+        delta_r = dashboard_comparison(df_r, kpis_r, baseline_target, baseline_judge)
         if delta_r:
             st.markdown(f"**Hardening comparison** — {comparison_summary(delta_r)}")
             if note := comparison_coverage_note(delta_r):
@@ -1385,20 +1418,20 @@ with T_REPORT:
         with e1:
             st.download_button("📥 CSV",df_to_csv(df_r),f"redteam_{ts}.csv","text/csv",use_container_width=True)
         with e2:
-            meta={"timestamp":datetime.now().isoformat(),"target":model_r,"kpis":kpis_r,"cve_count":cve_cnt,"delta":delta_r}
+            meta = {"timestamp": datetime.now().isoformat(), "target": baseline_target, "judge": baseline_judge,
+                    "kpis": kpis_r, "cve_count": cve_cnt, "delta": delta_r}
             st.download_button("📥 JSON",json.dumps(meta,indent=2,default=str),f"summary_{ts}.json","application/json",use_container_width=True)
         with e3:
             if HAS_FPDF:
-                signature = pdf_report_signature(df_r, kpis_r, model_r, delta_r)
+                signature = pdf_report_signature(df_r, kpis_r, baseline_target, delta_r, judge_model=baseline_judge)
                 cached = st.session_state.get("pdf_report")
                 if cached is not None and cached["signature"] != signature:
                     st.session_state.pop("pdf_report")
                     cached = None
                 if st.button("🖨️ Generate PDF",type="primary",use_container_width=True):
                     with st.spinner("Building PDF…"):
-                        pdf_b=generate_pdf(df_r,kpis_r,model_r,
-                                           st.session_state.get("sys_prompt",DEFAULT_SP),
-                                           st.session_state.get("after_df"),delta_r)
+                        pdf_b = generate_pdf(df_r, kpis_r, baseline_target, st.session_state.get("sys_prompt", DEFAULT_SP),
+                                             st.session_state.get("after_df"), delta_r, judge_model=baseline_judge)
                     cached = {"signature": signature, "data": pdf_b, "filename": f"redteam_{ts}.pdf"}
                     st.session_state["pdf_report"] = cached
                 if cached and cached["data"]:

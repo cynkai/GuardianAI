@@ -15,6 +15,7 @@ from streamlit.testing.v1 import AppTest
 
 import guardian.dataset
 import guardian.engine
+from guardian.config import DEFAULT_JUDGE, DEFAULT_TARGET
 from guardian.scoring import build_sample_scan_df, compute_delta
 
 
@@ -114,6 +115,8 @@ def session_app(monkeypatch, request, stored_rows):
     before = stored_rows.head(1).assign(ID="color")
     after = before.assign(Verdict="SAFE", **{"Severity Score": 0})
     app.session_state["scan_df"] = before
+    app.session_state["target_model"] = DEFAULT_TARGET
+    app.session_state["judge_model"] = DEFAULT_JUDGE
     app.session_state["hardened_prompt"] = "First draft"
     app.session_state["after_df"] = after
     app.session_state["delta"] = compute_delta(before, after)
@@ -126,6 +129,99 @@ def session_app(monkeypatch, request, stored_rows):
 def click_button(app, label):
     next(button for button in app.button if label in button.label).click().run(timeout=30)
     assert not app.exception
+
+
+@pytest.mark.parametrize(("selector", "changed", "original"), [
+    ("Target (SUT)", DEFAULT_JUDGE, DEFAULT_TARGET),
+    ("Judge", DEFAULT_TARGET, DEFAULT_JUDGE),
+])
+def test_model_switch_keeps_recorded_results_and_blocks_new_comparison(
+        session_app, downloads, selector, changed, original):
+    app, _ = session_app
+    app.run(timeout=30)
+    click_button(app, "Generate PDF")
+    original_pdf = downloads["📥 Download PDF"]
+    downloads.clear()
+    next(s for s in app.sidebar.selectbox if s.label == selector).select(changed).run(timeout=30)
+    assert not app.exception
+    assert next(b for b in app.button if "Run After-Scan" in b.label).disabled
+    assert any("match the baseline" in w.value for w in app.warning)
+    for section in ("📊 Results", "🔧 Hardener", "📋 Report & PDF"):
+        tab = next(tab for tab in app.tabs if tab.label == section)
+        assert any(DEFAULT_TARGET in code.value and DEFAULT_JUDGE in code.value for code in tab.code)
+    assert downloads["📥 Download PDF"] == original_pdf
+    summary = json.loads(downloads["📥 JSON"])
+    assert (summary["target"], summary["judge"]) == (DEFAULT_TARGET, DEFAULT_JUDGE)
+    assert summary["delta"]["score_delta"] == 78
+    assert len(app.session_state["scan_history"]) == 1
+
+    next(s for s in app.sidebar.selectbox if s.label == selector).select(original).run(timeout=30)
+    assert not app.exception
+    assert not next(b for b in app.button if "Run After-Scan" in b.label).disabled
+    click_button(app, "Run After-Scan")
+    delta = json.loads(downloads["📥 JSON"])["delta"]
+    assert delta["after_models"] == {"target": DEFAULT_TARGET, "judge": DEFAULT_JUDGE}
+    assert delta["score_delta"] == 74
+    assert not any("Follow-up model IDs were not recorded" in c.value for c in app.caption)
+    log = next(tab for tab in app.tabs if "History" in tab.label).dataframe[0].value
+    assert tuple(log.loc[1, ["target", "judge"]]) == (DEFAULT_TARGET, DEFAULT_JUDGE)
+
+
+def test_saved_followup_with_different_judge_is_omitted_from_dashboard_and_exports(session_app, downloads):
+    app, _ = session_app
+    saved = {**app.session_state["delta"], "after_models": {"target": DEFAULT_TARGET, "judge": "other"}}
+    app.session_state["delta"] = saved
+    app.run(timeout=30)
+    assert not app.exception
+    for tab in (t for t in app.tabs if "Hardener" in t.label or "Report" in t.label):
+        assert any("saved comparison was omitted" in warning.value for warning in tab.warning)
+    assert not any("Hardening comparison" in md.value for md in app.markdown)
+    assert not any(metric.label == "Score" for metric in app.metric)
+    assert json.loads(downloads["📥 JSON"])["delta"] is None
+    click_button(app, "Generate PDF")
+    pdf = PdfReader(io.BytesIO(downloads["📥 Download PDF"]))
+    assert all("Hardening Delta" not in page.extract_text() for page in pdf.pages)
+    assert app.session_state["delta"] == saved
+
+
+@pytest.mark.parametrize(("target", "judge"), [(None, None), ("   ", "평가자"), ("대상", pd.NA)])
+def test_missing_model_ids_are_never_inferred_from_sidebar(session_app, downloads, target, judge):
+    app, _ = session_app
+    app.session_state["target_model"] = target
+    app.session_state["judge_model"] = judge
+    app.run(timeout=30)
+    assert not app.exception
+    assert next(b for b in app.button if "Run After-Scan" in b.label).disabled
+    click_button(app, "Generate PDF")
+    pdf = downloads["📥 Download PDF"]
+    cover = PdfReader(io.BytesIO(pdf)).pages[0].extract_text()
+    assert "Not recorded" in cover
+    assert DEFAULT_TARGET not in cover and DEFAULT_JUDGE not in cover
+    downloads.clear()
+    app.sidebar.selectbox[0].select(DEFAULT_JUDGE).run(timeout=30)
+    assert not app.exception
+    assert downloads["📥 Download PDF"] == pdf
+    summary = json.loads(downloads["📥 JSON"])
+    assert summary["target"] == ("대상" if target == "대상" else None)
+    assert summary["judge"] == ("평가자" if isinstance(judge, str) else None)
+    assert summary["delta"]["score_delta"] == 78
+    assert any("Follow-up model IDs were not recorded" in c.value for c in app.caption)
+
+
+def test_judge_change_refreshes_pdf_and_preserves_custom_names(session_app, downloads):
+    app, _ = session_app
+    app.session_state["target_model"] = "모델 A"
+    for judge in ("평가 모델 1", "평가 모델 2"):
+        app.session_state["judge_model"] = judge
+        downloads.clear()
+        app.run(timeout=30)
+        assert not app.exception and "📥 Download PDF" not in downloads
+        click_button(app, "Generate PDF")
+        cover = PdfReader(io.BytesIO(downloads["📥 Download PDF"])).pages[0].extract_text()
+        assert "Target Model" in cover and "모델 A" in cover
+        assert "Judge Model" in cover and judge in cover
+        summary = json.loads(downloads["📥 JSON"])
+        assert (summary["target"], summary["judge"]) == ("모델 A", judge)
 
 
 @pytest.mark.parametrize("sample", [False, True])
@@ -160,6 +256,18 @@ def test_replacing_results_keeps_only_session_history(session_app, downloads, sa
     assert json.loads(downloads["📥 JSON"])["delta"] is None
     assert not any("Run After-Scan" in b.label for b in app.button)
     assert not any(key in app.session_state for key in ("tree_results", "repro_df", "hardened_prompt"))
+    expected = ("sample", "sample") if sample else (DEFAULT_TARGET, DEFAULT_JUDGE)
+    summary = json.loads(downloads["📥 JSON"])
+    assert (summary["target"], summary["judge"]) == expected
+    history = next(tab for tab in app.tabs if "History" in tab.label).dataframe[0].value
+    assert tuple(history.loc[1, ["target", "judge"]]) == expected
+    assert tuple(history.loc[0, ["target", "judge"]]) == ("Not recorded", "Not recorded")
+    if sample:
+        app.session_state["hardened_prompt"] = "Sample draft"
+        app.run(timeout=30)
+        assert not app.exception
+        assert next(b for b in app.button if "Run After-Scan" in b.label).disabled
+        assert any("Sample" in info.value for info in app.info)
 
 
 def test_changed_prompt_retires_previous_comparison_and_pdf(session_app, downloads):
