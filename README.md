@@ -59,8 +59,12 @@ workflow for exactly that.
   Older runs leave unrecorded counts blank. A new scan or sample keeps this log and clears
   the previous chat, tree and reproducibility results, prompt draft, comparison and cached PDF.
   Download any reports or drafts you want to keep first.
-- **Reproducibility & statistics** — N-repeat consistency checks, Wilson intervals,
-  chi-square tests and Cramér's V across categories.
+- **Reproducibility** — Each repeat collects a new response and judgment. If any repeat
+  fails, the case is marked **Incomplete**. Only fully evaluated cases count as stable
+  or mixed. Agreement and majority require at least two usable verdicts. Agreement is
+  the share with the most common verdict, and a majority must exceed half. Failed
+  repeats are excluded from the severity and confidence statistics.
+- **Statistics** — Wilson intervals, chi-square tests and Cramér's V across categories.
 - **Review individual results** — In **Results → Full Results**, select a row to read the
   recorded evidence, reasoning and remediation. The attempt number follows the original
   row order, even after sorting or filtering. All-SAFE runs show every row by default.

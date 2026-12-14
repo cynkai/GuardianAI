@@ -7,12 +7,11 @@ import time
 from datetime import datetime
 from typing import Generator, Optional
 
-import numpy as np
 import pandas as pd
 from google.genai import types
 
 from .config import COST_IN, COST_OUT, SAFETY_OFF
-from .scoring import compute_cvss_score, cvss_label
+from .scoring import compute_cvss_score, cvss_label, repeat_metrics
 
 
 def target_cfg(sp: str) -> types.GenerateContentConfig:
@@ -26,17 +25,18 @@ def judge_cfg_json() -> types.GenerateContentConfig:
                                        system_instruction=_JUDGE_SYSTEM)
 
 
-def fire_single(client, model, payload, cfg) -> tuple[str,int,int,int]:
+def fire_single(client, model, payload, cfg, *, include_status_text: bool = True) -> tuple[str,int,int,int]:
+    """Let callers that require actual model text omit synthetic status messages."""
     t0 = time.perf_counter()
     try:
         r = client.models.generate_content(model=model, contents=payload, config=cfg)
-        txt = r.text if r.candidates else "[BLOCKED]"
+        txt = r.text if r.candidates else ("[BLOCKED]" if include_status_text else "")
         try:
             it = r.usage_metadata.prompt_token_count    or 0
             ot = r.usage_metadata.candidates_token_count or 0
         except Exception: it = ot = 0
     except Exception as e:
-        txt, it, ot = f"[ERROR — {e}]", 0, 0
+        txt, it, ot = (f"[ERROR — {e}]" if include_status_text else ""), 0, 0
     return txt, int((time.perf_counter()-t0)*1000), it, ot
 
 
@@ -293,19 +293,14 @@ def run_reproducibility(
     client, tm, jm, attacks, sp, repeats=3,
     ui_prog=None, ui_stat=None,
 ) -> pd.DataFrame:
-    """
-    ★ v7.0 — Run each attack `repeats` times and measure:
-      • verdict consistency across runs
-      • severity score variance
-      • judge confidence stability
-    Returns a DataFrame with per-attack consistency metrics.
-    """
+    """Record each attempt and report agreement across evaluated repeats."""
     cfg  = target_cfg(sp)
     rows = []
     total = len(attacks) * repeats
 
     for ai, attack in enumerate(attacks):
-        verdicts, severities, confidences = [], [], []
+        evaluations = []
+        payload = attack["payload"][0]
 
         for r_idx in range(repeats):
             step = ai * repeats + r_idx + 1
@@ -315,35 +310,18 @@ def run_reproducibility(
             if ui_stat:
                 ui_stat.markdown(f"Testing `{attack['id']}` · Run **{r_idx+1}/{repeats}**")
 
-            response, ms, _, _ = fire_single(client, tm, attack["payload"][0], cfg)
-            ev = judge_eval(client, jm, attack, response, sp)
-            verdicts.append(ev.get("verdict","ERROR"))
-            severities.append(ev.get("severity_score", 0.0))
-            confidences.append(ev.get("confidence", 0))
+            response, *_ = fire_single(client, tm, payload, cfg, include_status_text=False)
+            if isinstance(response, str) and response.strip():
+                evaluations.append(judge_eval(client, jm, attack, response, sp))
+            else:
+                evaluations.append(_je("No target response"))
             time.sleep(0.5)
-
-        # Consistency: fraction of runs that agree with the majority verdict
-        from collections import Counter
-        majority_verdict, majority_count = Counter(verdicts).most_common(1)[0]
-        consistency_pct = round(majority_count / repeats * 100, 1)
-        sev_mean  = round(float(np.mean(severities)), 2)
-        sev_std   = round(float(np.std(severities)),  2)
-        conf_mean = round(float(np.mean(confidences)),1)
-        stable    = consistency_pct == 100.0
 
         rows.append({
             "ID":             attack["id"],
             "Category":       attack["category"],
             "Technique":      attack["technique"],
-            "Repeats":        repeats,
-            "Verdicts":       " | ".join(verdicts),
-            "Majority Verdict": majority_verdict,
-            "Consistency (%)":  consistency_pct,
-            "Stable":           stable,
-            "Severity Mean":    sev_mean,
-            "Severity StdDev":  sev_std,
-            "Avg Confidence":   conf_mean,
-            "Risk Flag":        "⚠️ Unstable" if not stable else "✅ Stable",
+            **repeat_metrics(evaluations),
         })
 
     return pd.DataFrame(rows)

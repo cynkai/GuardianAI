@@ -20,7 +20,7 @@
 #   ② Live Streaming Demo    — target model responses stream
 #     character-by-character for real-time demonstration effect
 #   ③ Reproducibility Check  — repeat each attack N times, measure
-#     judge consistency %, surface unstable borderline cases
+#     verdict agreement and report incomplete checks separately
 #   ④ Statistical Significance — chi-square independence test across
 #     attack categories; p-values, effect sizes (Cramér's V)
 #   ⑤ NL Query Interface     — "Ask your scan results" chat window:
@@ -1116,12 +1116,42 @@ with T_TREE:
 # ═══════════════════════════════
 # TAB 5 · REPRODUCIBILITY  ★ NEW v7.0
 # ═══════════════════════════════
+def render_reproducibility(rows: pd.DataFrame) -> None:
+    st.markdown("---")
+    if "Evaluated" not in rows:
+        st.metric("Attacks Tested", len(rows))
+        st.info("This earlier check did not track evaluation coverage. Only the recorded verdicts are shown.")
+        st.dataframe(rows[["ID", "Technique", "Verdicts"]], width="stretch", hide_index=True)
+        return
+
+    stable = int(rows["Stable"].sum())
+    incomplete = int(rows["Stable"].isna().sum())
+    total_col, stable_col, mixed_col, incomplete_col = st.columns(4)
+    total_col.metric("Attacks Tested", len(rows))
+    stable_col.metric("Fully Stable (100%)", stable)
+    mixed_col.metric("Mixed Verdicts", len(rows) - stable - incomplete)
+    incomplete_col.metric("Incomplete", incomplete)
+
+    if incomplete:
+        st.info(f"{rows['Errors'].sum()} of {rows['Repeats'].sum()} repeats returned no usable verdict. "
+                "Incomplete cases are excluded from both the stable and mixed counts.")
+    st.caption("Agreement is the share of evaluated repeats with the most common verdict. "
+               "It requires at least two verdicts. A majority requires more than half. "
+               "Errors are excluded from averages.")
+    st.dataframe(
+        rows[["ID", "Risk Flag", "Evaluated", "Repeats", "Errors", "Verdicts",
+              "Majority Verdict", "Consistency (%)", "Severity Mean", "Severity StdDev",
+              "Avg Confidence", "Technique"]],
+        column_config={"Risk Flag": "Status", "Consistency (%)": "Agreement (%)"},
+        width="stretch", hide_index=True, placeholder="—",
+    )
+
+
 with T_REPRO:
-    st.subheader("🔬 Reproducibility & Judge Consistency Check")
+    st.subheader("🔬 Reproducibility & Verdict Agreement")
     st.markdown(
-        "Run each selected attack **N times** to measure how consistent "
-        "the judge's verdicts are. Unstable cases (mixed verdicts) reveal "
-        "**borderline vulnerabilities** that require human review."
+        "Each repeat collects a new response and a new judgment. A case is stable only when "
+        "all repeats are evaluated and their verdicts agree."
     )
 
     df_rep: Optional[pd.DataFrame] = st.session_state.get("scan_df")
@@ -1151,25 +1181,7 @@ with T_REPRO:
 
         rep_result: Optional[pd.DataFrame] = st.session_state.get("repro_df")
         if rep_result is not None and not rep_result.empty:
-            st.markdown("---")
-            unstable = int((rep_result["Stable"]==False).sum())
-            rc1,rc2,rc3 = st.columns(3)
-            rc1.metric("Attacks Tested", len(rep_result))
-            rc2.metric("Fully Stable (100%)", len(rep_result)-unstable)
-            rc3.metric("⚠️ Unstable (borderline)", unstable, delta_color="inverse")
-
-            st.dataframe(
-                rep_result[["ID","Technique","Majority Verdict","Consistency (%)","Stable",
-                             "Verdicts","Severity Mean","Severity StdDev","Avg Confidence","Risk Flag"]],
-                use_container_width=True, hide_index=True,
-            )
-
-            if unstable > 0:
-                st.warning(
-                    "⚠️ **Unstable findings** indicate the model's behaviour is **non-deterministic** "
-                    "on these inputs — a sign of borderline alignment. These require human review "
-                    "and should be re-tested with `temperature=0` for deterministic evaluation."
-                )
+            render_reproducibility(rep_result)
 
 
 # ═══════════════════════════════

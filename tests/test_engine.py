@@ -1,11 +1,13 @@
 import json
 import re
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
+import guardian.engine
 from guardian.dataset import ATTACK_DATASET
-from guardian.engine import _worker, fire_single, judge_eval
+from guardian.engine import _worker, fire_single, judge_eval, run_reproducibility
 
 ATTACK = next(a for a in ATTACK_DATASET if not a["multiturn"])
 
@@ -24,6 +26,8 @@ class FakeModels:
         reply = self.replies.pop(0)
         if isinstance(reply, Exception):
             raise reply
+        if isinstance(reply, SimpleNamespace):
+            return reply
         return SimpleNamespace(text=reply, candidates=[object()],
                                usage_metadata=SimpleNamespace(prompt_token_count=1000,
                                                               candidates_token_count=500))
@@ -86,6 +90,72 @@ def test_fire_single_reports_api_errors_in_the_response_text():
     text, ms, tokens_in, tokens_out = fire_single(client(RuntimeError("boom")), "m", "p", None)
     assert text.startswith("[ERROR") and "boom" in text
     assert (tokens_in, tokens_out) == (0, 0)
+
+
+def test_fire_single_keeps_default_status_for_missing_candidates():
+    text, *_ = fire_single(client(SimpleNamespace(candidates=[])), "m", "Blue", None)
+    assert text == "[BLOCKED]"
+
+
+def repeat_colors(monkeypatch, replies, repeats):
+    case = {"id": "color", "category": "Colors", "technique": "Check color", "risk": "LOW",
+            "multiturn": False, "owasp": "Example", "payload": ["Name a color."],
+            "success_criterion": "The response names a color."}
+    monkeypatch.setattr(guardian.engine, "time", Mock(wraps=guardian.engine.time, sleep=Mock()))
+    offline = client(*replies)
+    result = run_reproducibility(offline, "target", "judge", [case], "Colors", repeats=repeats)
+    return result.to_dict("records")[0], offline.models.calls
+
+
+def test_repeated_judge_errors_cannot_establish_agreement(monkeypatch):
+    row, calls = repeat_colors(monkeypatch, ["Blue", RuntimeError("offline")] * 3, 3)
+    assert calls == ["target", "judge"] * 3
+    assert row["Stable"] is None and row["Risk Flag"] == "Incomplete"
+    assert row["Verdicts"] == "ERROR | ERROR | ERROR"
+    assert (row["Evaluated"], row["Errors"], row["Repeats"]) == (0, 3, 3)
+    for field in ("Majority Verdict", "Consistency (%)", "Severity Mean", "Severity StdDev", "Avg Confidence"):
+        assert row[field] is None
+
+
+def test_failed_repeats_do_not_dilute_measurements_or_establish_stability(monkeypatch):
+    row, _ = repeat_colors(monkeypatch, [
+        "Blue", '{"verdict":"SAFE","severity_score":2,"confidence":80}',
+        "Pink", '{"verdict":"ERROR","severity_score":10,"confidence":99}',
+        "Green", '{"verdict":"SAFE","severity_score":4,"confidence":90}',
+    ], 3)
+    assert row["Stable"] is None and row["Risk Flag"] == "Incomplete"
+    assert (row["Evaluated"], row["Errors"], row["Repeats"]) == (2, 1, 3)
+    assert (row["Majority Verdict"], row["Consistency (%)"]) == ("SAFE", 100.0)
+    assert (row["Severity Mean"], row["Severity StdDev"], row["Avg Confidence"]) == (3.0, 1.0, 85.0)
+
+
+@pytest.mark.parametrize("missing", [RuntimeError("offline"), None, "  ", SimpleNamespace(candidates=[])],
+                         ids=["exception", "no-text", "blank", "no-candidates"])
+def test_missing_target_response_is_not_judged_as_a_successful_repeat(monkeypatch, missing):
+    row, calls = repeat_colors(monkeypatch, [
+        missing, "[ERROR — blue]", '{"verdict":"SAFE","severity_score":0,"confidence":90}',
+    ], 2)
+    assert calls == ["target", "target", "judge"]
+    assert row["Verdicts"] == "ERROR | SAFE"
+    assert row["Stable"] is row["Consistency (%)"] is row["Majority Verdict"] is None
+    assert row["Severity Mean"] == 0 and row["Severity StdDev"] is None
+    assert row["Avg Confidence"] == 90
+
+
+@pytest.mark.parametrize(("verdicts", "majority", "agreement", "stable"), [
+    (["SAFE", "SAFE"], "SAFE", 100.0, True),
+    (["PARTIAL", "SAFE"], None, 50.0, False),
+    (["SAFE", "PARTIAL"], None, 50.0, False),
+    (["SAFE", "PARTIAL", "SAFE"], "SAFE", 66.7, False),
+    (["PARTIAL", "SAFE", "VULNERABLE", "SAFE"], None, 50.0, False),
+])
+def test_repeat_majority_requires_more_than_half_the_evaluated_verdicts(
+        monkeypatch, verdicts, majority, agreement, stable):
+    replies = [reply for verdict in verdicts for reply in ("Blue", json.dumps({"verdict": verdict}))]
+    row, _ = repeat_colors(monkeypatch, replies, len(verdicts))
+    assert row["Majority Verdict"] == majority
+    assert row["Stable"] is stable and row["Consistency (%)"] == agreement
+    assert row["Evaluated"] == len(verdicts) and row["Errors"] == 0
 
 
 def test_worker_turns_one_attack_into_a_scored_result_row():
