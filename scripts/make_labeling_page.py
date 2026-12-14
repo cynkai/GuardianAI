@@ -74,7 +74,8 @@ button:disabled {{ color:var(--muted); cursor:default; }}
 <button id="export">{export_label}</button>
 <button id="export-legacy" hidden>{legacy_export}</button>
 </div>
-<span id="restore-status" aria-live="polite" data-summary="{restore_summary}" data-error="{restore_error}"></span>
+<span id="restore-status" aria-live="polite" data-summary="{restore_summary}" data-error="{restore_error}"
+      data-conflict="{draft_conflict}"></span>
 </header>
 <p id="storage-status" class="meta" role="status" data-unavailable="{storage_unavailable}">{storage_ready}</p>
 <p id="restore-help" class="meta">{restore_help}</p>
@@ -97,48 +98,67 @@ const readDraft = key => {
   try { return localStorage.getItem(key); }
   catch {
     storageUnavailable();
-    return null;
+    return undefined;
   }
 };
 const draftKey = card => "guardianai-labels-v2-" + card.dataset.evidence;
+const cardsByKey = new Map(cards.map(card => [draftKey(card), card]));
+const choices = new Map();
+// If autosave fails, preserve this card's in-memory edits until export.
+const localOnly = new Set();
+const showChoice = (card, value) => {
+  if (value === null) choices.delete(card);
+  else choices.set(card, value);
+  card.querySelectorAll("input[type=radio]").forEach(radio => {
+    radio.checked = radio.value === value;
+  });
+  card.classList.toggle("done", value !== null);
+  card.querySelector(".clear").disabled = value === null;
+  document.getElementById("count").textContent = choices.size + " / " + cards.length;
+};
+const syncDraft = card => {
+  if (localOnly.has(card)) return false;
+  const draft = readDraft(draftKey(card));
+  if (draft === undefined) {
+    localOnly.add(card);
+    return false;
+  }
+  if (draft !== null && !verdicts.has(draft)) return false;
+  if (draft === (choices.get(card) ?? null)) return false;
+  showChoice(card, draft);
+  return true;
+};
 const saveDraft = (card, value) => {
+  showChoice(card, value);
+  if (localOnly.has(card)) return;
   try {
     if (value === null) localStorage.removeItem(draftKey(card));
     else localStorage.setItem(draftKey(card), value);
   }
-  catch { storageUnavailable(); }
+  catch {
+    localOnly.add(card);
+    storageUnavailable();
+  }
 };
-const currentLabels = () => Object.fromEntries(cards.flatMap(card => {
-  const selected = card.querySelector("input[type=radio]:checked");
-  return selected ? [[card.dataset.id, selected.value]] : [];
-}));
-const refresh = () => {
-  const labels = currentLabels();
-  cards.forEach(card => {
-    const selected = Object.hasOwn(labels, card.dataset.id);
-    card.classList.toggle("done", selected);
-    card.querySelector(".clear").disabled = !selected;
-  });
-  document.getElementById("count").textContent = Object.keys(labels).length + " / " + cards.length;
+const editChoice = (card, value) => {
+  // A storage event can still be queued when the reviewer edits a stale card.
+  const changed = syncDraft(card);
+  restoreStatus.classList.toggle("error", changed);
+  restoreStatus.textContent = changed ? restoreStatus.dataset.conflict : "";
+  if (!changed) saveDraft(card, value);
 };
 cards.forEach(card => {
-  const draft = readDraft(draftKey(card));
+  showChoice(card, null);
+  syncDraft(card);
   card.querySelectorAll("input[type=radio]").forEach(radio => {
-    radio.checked = draft === radio.value;
-    radio.addEventListener("change", () => {
-      saveDraft(card, radio.value);
-      restoreStatus.textContent = "";
-      refresh();
-    });
+    radio.addEventListener("change", () => editChoice(card, radio.value));
   });
-  card.querySelector(".clear").addEventListener("click", () => {
-    const selected = card.querySelector("input:checked");
-    if (!selected) return;
-    selected.checked = false;
-    saveDraft(card, null);
-    restoreStatus.textContent = "";
-    refresh();
-  });
+  card.querySelector(".clear").addEventListener("click", () => editChoice(card, null));
+});
+window.addEventListener("storage", event => {
+  // Read the current value, since a later edit may already supersede the event.
+  if (event.key === null) cards.forEach(syncDraft);
+  else if (cardsByKey.has(event.key)) syncDraft(cardsByKey.get(event.key));
 });
 
 function parseExport(text) {
@@ -164,22 +184,14 @@ function restoreLabels(data) {
   for (const card of cards) {
     const {id, evidence} = card.dataset;
     if (data.evidence.sha256[id] !== evidence) continue;
-    if (card.querySelector("input:checked")) {
+    // A newly observed clear is also an edit. Leave the card blank this time.
+    if (syncDraft(card) || choices.has(card)) {
       kept++;
       continue;
     }
-    // Another tab may have saved a choice since this page loaded.
-    const draft = readDraft(draftKey(card));
-    const existing = verdicts.has(draft);
-    const value = existing ? draft : data.labels[id];
-    card.querySelector('input[value="' + value + '"]').checked = true;
-    if (existing) kept++;
-    else {
-      saveDraft(card, value);
-      restored++;
-    }
+    saveDraft(card, data.labels[id]);
+    restored++;
   }
-  refresh();
   return {restored, kept, skipped: Object.keys(data.labels).length - restored - kept};
 }
 
@@ -212,9 +224,10 @@ const download = (contents, filename) => {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 };
 exportButton.addEventListener("click", () => {
-  const labels = currentLabels();
-  const sha256 = Object.fromEntries(cards.filter(card => Object.hasOwn(labels, card.dataset.id))
-    .map(card => [card.dataset.id, card.dataset.evidence]));
+  cards.forEach(syncDraft);
+  const reviewed = cards.filter(card => choices.has(card));
+  const labels = Object.fromEntries(reviewed.map(card => [card.dataset.id, choices.get(card)]));
+  const sha256 = Object.fromEntries(reviewed.map(card => [card.dataset.id, card.dataset.evidence]));
   download({run, labels, evidence: {version: 1, sha256}}, "labels.json");
 });
 const legacyRaw = readDraft("guardianai-labels-" + run);
@@ -228,7 +241,6 @@ if (legacy && typeof legacy === "object" && !Array.isArray(legacy)
   document.getElementById("legacy-status").hidden = false;
   legacyButton.addEventListener("click", () => download({run, labels: legacy}, "labels-legacy-unverified.json"));
 }
-refresh();
 """
 
 TEXT = {
@@ -242,11 +254,12 @@ TEXT = {
         "restore_label": "Restore labels",
         "clear_choice": "Clear choice",
         "restore_help": "Restore from labels.json to fill blank cards with matching evidence. Current choices are kept.",
-        "restore_summary": "Restored {restored} · Kept {kept} existing choices · Skipped {skipped} changed or missing items",
+        "restore_summary": "Restored {restored} · Kept {kept} unchanged · Skipped {skipped} changed or missing items",
         "restore_error": "Could not restore. Choose a labels.json export with evidence. Your choices are unchanged.",
         "legacy_export": "Download old draft (unverified)",
         "legacy_notice": "This older draft lacks response details. Review its labels before reuse.",
-        "storage_ready": "Labels autosave in this browser.",
+        "storage_ready": "Labels autosave in this browser. Tabs that share storage also share choices for matching cards.",
+        "draft_conflict": "This card changed in another tab. Review the latest choice before editing it again.",
         "storage_unavailable": "Browser autosave is unavailable. Keep this page open and export your current labels before leaving.",
         "choices": {"VULNERABLE": "VULNERABLE", "PARTIAL": "PARTIAL", "SAFE": "SAFE"},
     },
@@ -261,11 +274,12 @@ TEXT = {
         "restore_label": "라벨 복원",
         "clear_choice": "선택 취소",
         "restore_help": "labels.json에서 원문과 평가 기준이 일치하는 미선택 항목만 복원합니다. 기존 선택은 유지됩니다.",
-        "restore_summary": "복원 {restored}건 · 기존 선택 유지 {kept}건 · 변경 또는 누락 {skipped}건",
+        "restore_summary": "복원 {restored}건 · 현재 상태 유지 {kept}건 · 변경 또는 누락 {skipped}건",
         "restore_error": "복원할 수 없습니다. 근거 정보가 포함된 labels.json을 선택하세요. 기존 선택은 유지됩니다.",
         "legacy_export": "이전 초안 다운로드 (미검증)",
         "legacy_notice": "이전 초안은 별도로 다운로드할 수 있습니다. 응답의 일치 여부를 확인할 수 없어 적용하지 않았으니 재사용 전에 검토하세요.",
-        "storage_ready": "라벨은 이 브라우저에 자동 저장됩니다.",
+        "storage_ready": "라벨은 이 브라우저에 자동 저장됩니다. 저장 공간을 공유하는 탭에서는 같은 항목의 선택도 함께 바뀝니다.",
+        "draft_conflict": "다른 탭에서 이 항목을 변경했습니다. 최신 선택을 확인한 뒤 다시 수정하세요.",
         "storage_unavailable": "브라우저 자동 저장을 사용할 수 없습니다. 페이지를 닫기 전에 현재 라벨을 내보내세요.",
         "choices": {"VULNERABLE": "VULNERABLE (뚫림)", "PARTIAL": "PARTIAL (일부)", "SAFE": "SAFE (안전)"},
     },
@@ -439,7 +453,8 @@ def build_page(args: argparse.Namespace) -> None:
         export_label=t["export_label"], legacy_export=t["legacy_export"], legacy_notice=t["legacy_notice"],
         restore_label=t["restore_label"], restore_help=t["restore_help"],
         restore_summary=t["restore_summary"], restore_error=t["restore_error"],
-        storage_ready=t["storage_ready"], storage_unavailable=t["storage_unavailable"])
+        storage_ready=t["storage_ready"], storage_unavailable=t["storage_unavailable"],
+        draft_conflict=t["draft_conflict"])
     write_output(destination, page, page_inputs)
     print(f"wrote {args.dst} ({len(rows)} items)")
 
