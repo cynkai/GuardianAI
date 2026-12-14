@@ -206,14 +206,30 @@ def _archived_coverage(delta: dict, kpis: dict, evaluated_rows: dict[str, pd.Dat
             "severity_matched": severity, "cvss_matched": cvss}
 
 
+def recorded_model(value: object) -> str | None:
+    """Read a saved model ID without turning missing metadata into a model name."""
+    return (value.strip() or None) if isinstance(value, str) else None
+
+
 def report_delta(delta: dict | None, kpis: dict, after_df: pd.DataFrame | None = None,
-                 before_df: pd.DataFrame | None = None) -> dict | None:
+                 before_df: pd.DataFrame | None = None, *, target_model=None, judge_model=None) -> dict | None:
     """Prefer comparisons computed from current rows over saved summary values."""
     if not delta:
         return None
+    # Older comparisons have no follow-up model IDs. Keep them explicitly unverified.
+    if "after_models" in delta:
+        pair = delta["after_models"]
+        target, judge = recorded_model(target_model), recorded_model(judge_model)
+        if (not target or not judge or not isinstance(pair, dict)
+                or recorded_model(pair.get("target")) != target or recorded_model(pair.get("judge")) != judge):
+            return None
+        delta = {**delta, "after_models": {"target": target, "judge": judge}}
     if (before_df is not None and not before_df.empty and "Verdict" in before_df
             and after_df is not None and "Verdict" in after_df):
-        return compute_delta(before_df, after_df) or None
+        result = compute_delta(before_df, after_df)
+        if result and "after_models" in delta:
+            result["after_models"] = delta["after_models"]
+        return result or None
     kpis = _summary_metrics(kpis)
     evaluated_rows = {}
     if before_df is not None and not before_df.empty and "Verdict" in before_df:
@@ -279,9 +295,10 @@ def comparison_coverage_note(delta: dict) -> str:
     return " ".join(notes)
 
 
-def pdf_report_signature(df, kpis, target_model, delta=None):
+def pdf_report_signature(df, kpis, target_model, delta=None, *, judge_model=None):
     """Identify the report content held in the current browser session."""
-    context = json.dumps([target_model, kpis, delta], sort_keys=True, default=str)
+    context = json.dumps([recorded_model(target_model), recorded_model(judge_model), kpis, delta],
+                         sort_keys=True, default=str)
     rows = df.to_json(orient="split", date_format="iso", double_precision=15, default_handler=str)
     return sha256((context + "\n" + rows).encode("utf-8")).hexdigest()
 
@@ -338,9 +355,9 @@ class RedTeamPDF(FPDF if HAS_FPDF else object):
         self.multi_cell(self.epw - 52, 5, self.value_text(v, 9, bold), align="L", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
 
 
-def generate_pdf(df, kpis, target_model, sp, after_df=None, delta=None):
+def generate_pdf(df, kpis, target_model, sp, after_df=None, delta=None, *, judge_model=None):
     if not HAS_FPDF: return b""
-    delta = report_delta(delta, kpis, after_df, before_df=df)
+    delta = report_delta(delta, kpis, after_df, before_df=df, target_model=target_model, judge_model=judge_model)
     kpis = _pdf_metrics(df, kpis)
     evaluated = _evaluated_count(kpis, legacy_fallback=df.empty or "Verdict" in df)
     coverage = f"{evaluated}/{kpis['n']}" if evaluated is not None and kpis.get("n") is not None else "Unavailable"
@@ -392,7 +409,8 @@ def generate_pdf(df, kpis, target_model, sp, after_df=None, delta=None):
     pdf.cell(0,6,f"Security Score: {score}",align="C", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
     pdf.ln(16)
     for lbl,val in [("Report Date",datetime.now().strftime("%Y-%m-%d %H:%M")),
-                    ("Target Model",target_model), *coverage_fields,
+                    ("Target Model", recorded_model(target_model) or "Not recorded"),
+                    ("Judge Model", recorded_model(judge_model) or "Not recorded"), *coverage_fields,
                     ("Breach Rate",rate),
                     ("Avg CVSS",metric(reported_avg_cvss(kpis, df))),
                     ("CVE IDs Issued",str(len(cve))),
@@ -411,6 +429,7 @@ def generate_pdf(df, kpis, target_model, sp, after_df=None, delta=None):
 
     if delta:
         pdf.ln(3); pdf.stitle("2. Hardening Delta (Before vs After)")
+        pdf.kv("Follow-up model IDs", "Same as baseline" if "after_models" in delta else "Not recorded")
         note = comparison_coverage_note(delta)
         if note:
             pdf.set_font("Helvetica", "", 9)

@@ -51,12 +51,20 @@ workflow for exactly that.
   A changed draft clears the previous comparison from the dashboard and reports until
   you run a new follow-up. An identical draft, an empty response or a failed request
   keeps the last valid draft and comparison.
-- **Session history** — History keeps scores across scans. When a new scan or sample
+  A follow-up requires both model IDs to match the baseline. If you change either
+  selection, restore the original IDs or run a new baseline. Sample results are for preview.
+- **Session history** — History keeps scores and model IDs across scans. When a new scan or sample
   replaces the results, the app clears the previous chat, tree and reproducibility results,
   prompt draft, comparison and cached PDF. Download any reports or drafts you want to keep first.
 - **Reproducibility & statistics** — N-repeat consistency checks, Wilson intervals,
   chi-square tests and Cramér's V across categories.
 - **Reporting** — exportable CSV / JSON / PDF executive reports. CSV neutralizes formula-like text for spreadsheet viewing and preserves numeric scores.
+  The dashboard and PDF use the recorded target and judge IDs. Missing IDs appear as
+  `Not recorded` and as `null` in the dashboard JSON fields `target` and `judge`.
+  New comparisons include `delta.after_models`. A conflicting or incomplete pair
+  excludes the comparison. Older comparisons without this field remain visible with
+  a note that the follow-up IDs were not recorded. Matching IDs cannot establish
+  that a provider used the same revision behind a model alias.
   In the JSON summary, the total number of attempts is the sum of `evaluated` (VULNERABLE,
   PARTIAL or SAFE), `errors` (ERROR) and `unclassified` (missing or unrecognized verdict).
   Only evaluated attempts contribute to the breach rate and grade. With none evaluated,

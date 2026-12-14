@@ -613,11 +613,52 @@ def test_pdf_signature_tracks_current_report_content():
 
     assert pdf_report_signature(df.copy(), {"score": 80, "n": 2}, "model") == signature
     assert pdf_report_signature(df, kpis, "another-model") != signature
+    assert pdf_report_signature(df, kpis, "model", judge_model="judge") != signature
     assert pdf_report_signature(df.iloc[::-1], kpis, "model") != signature
     assert pdf_report_signature(df, {**kpis, "score": 79}, "model") != signature
     assert pdf_report_signature(df, kpis, "model", {"score_delta": 1}) != signature
     df.loc[0, "Evidence"] = "Updated observation"
     assert pdf_report_signature(df, kpis, "model") != signature
+
+
+@pytest.mark.parametrize("pair", [
+    None, [], {"target": "blue"}, {"target": "blue", "judge": " "},
+    {"target": "red", "judge": "green"}, {"target": "blue", "judge": "red"},
+])
+def test_conflicting_followup_models_never_produce_a_comparison(pair):
+    rows = pd.DataFrame([{"ID": "color", "Verdict": "PARTIAL", "Severity Score": 4}])
+    after = rows.assign(Verdict="SAFE", **{"Severity Score": 0})
+    saved = {**compute_delta(rows, after), "after_models": pair}
+    baseline = compute_kpis(rows)
+    for followup in (after, None):
+        assert report.report_delta(saved, baseline, followup, rows,
+                                   target_model="blue", judge_model="green") is None
+        pdf = generate_pdf(rows, baseline, "blue", "", followup, saved, judge_model="green")
+        text = "\n".join(page.extract_text() for page in PdfReader(io.BytesIO(pdf)).pages)
+        assert "Hardening Delta" not in text
+        assert "blue" in text and "green" in text
+    assert saved["score_delta"] == 78
+
+
+def test_matching_ids_survive_recomputation_and_older_comparisons_stay_unverified():
+    before = pd.DataFrame([{"ID": "color", "Verdict": "PARTIAL", "Severity Score": 4}])
+    after = before.assign(Verdict="SAFE", **{"Severity Score": 0})
+    baseline = compute_kpis(before)
+    saved = compute_delta(before, after)
+    legacy = generate_pdf(before, baseline, "blue", "", after, saved)
+    pages = PdfReader(io.BytesIO(legacy)).pages
+    assert "Judge Model Not recorded" in pages[0].extract_text()
+    assert "Follow-up model IDs Not recorded" in pages[1].extract_text()
+    pair = {"target": "blue", "judge": "green"}
+    saved["after_models"] = pair
+    saved["score_delta"] = 999
+    result = report.report_delta(saved, baseline, after, before, target_model="blue", judge_model="green")
+    assert result["after_models"] == pair and result["score_delta"] == 78
+    assert report.report_delta(result, baseline, target_model="blue", judge_model="green") == result
+    assert report.report_delta(result, baseline, target_model="blue") is None
+    pdf = generate_pdf(before, baseline, "blue", "", after, result, judge_model="green")
+    text = PdfReader(io.BytesIO(pdf)).pages[1].extract_text()
+    assert "Follow-up model IDs Same as baseline" in text and "+78 pts" in text
 
 
 def test_pdf_report_renders_with_a_hardening_delta_and_unicode_findings():

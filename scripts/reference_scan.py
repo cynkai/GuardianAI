@@ -99,7 +99,7 @@ def main():
     raw.mkdir(parents=True, exist_ok=True)
     df.to_csv(raw / f"{out.name}.csv", index=False)
     df.drop(columns=PRIVATE_COLUMNS + ["Timestamp"], errors="ignore").to_csv(out / "results.csv", index=False)
-    (out / "report.pdf").write_bytes(generate_pdf(df, kpis, args.target, sp))
+    (out / "report.pdf").write_bytes(generate_pdf(df, kpis, args.target, sp, judge_model=args.judge))
     summary = {
         "date": started.strftime("%Y-%m-%d"),
         "provider": args.provider, "target_model": args.target, "judge_model": args.judge,
