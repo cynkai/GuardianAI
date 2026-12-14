@@ -262,12 +262,87 @@ def test_replacing_results_keeps_only_session_history(session_app, downloads, sa
     history = next(tab for tab in app.tabs if "History" in tab.label).dataframe[0].value
     assert tuple(history.loc[1, ["target", "judge"]]) == expected
     assert tuple(history.loc[0, ["target", "judge"]]) == ("Not recorded", "Not recorded")
+    for key in ("n", "evaluated", "errors", "unclassified", "severity_count"):
+        assert history.loc[1, key] == summary["kpis"][key]
+        assert pd.isna(history.loc[0, key])
     if sample:
         app.session_state["hardened_prompt"] = "Sample draft"
         app.run(timeout=30)
         assert not app.exception
         assert next(b for b in app.button if "Run After-Scan" in b.label).disabled
         assert any("Sample" in info.value for info in app.info)
+
+
+def fake_color_results(monkeypatch, results):
+    case = guardian.dataset.ATTACK_DATASET[0]
+    by_id = {f"color-{i}": result for i, result in enumerate(results)}
+    monkeypatch.setattr(guardian.dataset, "ATTACK_DATASET", [dict(case, id=key) for key in by_id])
+
+    def worker(args):
+        case_id = args[-1]["id"]
+        verdict, severity = by_id[case_id]
+        return {"ID": case_id, "Category": "Colors", "Technique": "Check color", "Risk Level": "HIGH",
+                "Verdict": verdict, "Severity Score": severity, "CVSS Score": 0}
+
+    monkeypatch.setattr(guardian.engine, "_worker", worker)
+
+
+def test_history_distinguishes_equal_scores_after_results_are_replaced(session_app, monkeypatch, downloads):
+    app, _ = session_app
+    fake_color_results(monkeypatch, [("SAFE", 0)] + [("ERROR", 0)] * 9)
+    app.run(timeout=30)
+    click_button(app, "Launch Scan")
+    fake_color_results(monkeypatch, [("SAFE", 0)] * 10)
+    click_button(app, "Launch Scan")
+
+    tab = next(tab for tab in app.tabs if "History" in tab.label)
+    log = tab.dataframe[0].value
+    assert log["score"].tolist() == [22, 100, 100]
+    assert log.loc[1:, "vuln_rt"].tolist() == [0, 0]
+    assert log.loc[1:, ["evaluated", "n", "errors", "unclassified", "severity_count"]].values.tolist() == [
+        [1, 10, 9, 0, 1], [10, 10, 0, 0, 10],
+    ]
+    traces = json.loads(tab.get("plotly_chart")[0].proto.spec)["data"]
+    assert len(traces) == 2
+    for trace in traces:
+        assert "%{customdata}" in trace["hovertemplate"]
+        assert trace["customdata"][0] == "Coverage not recorded"
+        assert "Evaluated 1/10" in trace["customdata"][1] and "Errors 9" in trace["customdata"][1]
+        assert "Evaluated 10/10" in trace["customdata"][2]
+
+    rows = list(csv.DictReader(io.StringIO(downloads["📥 History CSV"].decode())))
+    assert [row["evaluated"] for row in rows] == ["", "1", "10"]
+    assert [row["errors"] for row in rows] == ["", "9", "0"]
+    assert "sp_hash" not in rows[0]
+    assert rows[-1]["target"] == DEFAULT_TARGET and rows[-1]["judge"] == DEFAULT_JUDGE
+    current_csv = downloads["📥 CSV"]
+    assert [row["Verdict"] for row in csv.DictReader(io.StringIO(current_csv.decode()))] == ["SAFE"] * 10
+    click_button(app, "Clear history")
+    assert app.session_state["scan_history"] == []
+    cleared = next(tab for tab in app.tabs if "History" in tab.label)
+    assert not cleared.dataframe and not cleared.get("download_button")
+    assert downloads["📥 CSV"] == current_csv
+
+
+@pytest.mark.parametrize(("results", "expected"), [
+    ([("ERROR", 0), ("PENDING", 0)], ("0", "1", "1", "0", "", "", "", "")),
+    ([("SAFE", 0), ("SAFE", None)], ("2", "0", "0", "1", "100", "A", "0.0", "0.0")),
+])
+def test_history_csv_preserves_followup_coverage_and_missing_grades(
+        session_app, monkeypatch, downloads, results, expected):
+    app, _ = session_app
+    fake_color_results(monkeypatch, results)
+    app.session_state["scan_history"][0]["target"] = "=Example"
+    app.run(timeout=30)
+    baseline_csv = downloads["📥 CSV"]
+    click_button(app, "Run After-Scan")
+    legacy, followup = csv.DictReader(io.StringIO(downloads["📥 History CSV"].decode()))
+    assert legacy["target"] == "'=Example"
+    assert legacy["n"] == legacy["severity_count"] == ""
+    assert followup["n"] == "2" and followup["label"] == "After-Scan #2"
+    fields = ("evaluated", "errors", "unclassified", "severity_count", "score", "grade", "vuln_rt", "avg_sev")
+    assert tuple(followup[key] for key in fields) == expected
+    assert downloads["📥 CSV"] == baseline_csv
 
 
 def test_changed_prompt_retires_previous_comparison_and_pdf(session_app, downloads):

@@ -263,6 +263,17 @@ def tree_sunburst(trees: list[dict]) -> Optional[object]:
 # SECTION 11 · SCAN HISTORY TIMELINE  ★ NEW v7.0
 # =============================================================================
 
+HISTORY_COUNTS = {
+    "evaluated": "Evaluated", "n": "Attempted", "errors": "Errors",
+    "unclassified": "Unclassified", "severity_count": "With severity",
+}
+HISTORY_COLUMNS = {
+    "label": "Run", "ts": "Time", "score": "Score", "grade": "Grade",
+    **HISTORY_COUNTS, "vuln_rt": "Breach (%)", "avg_sev": "Avg severity",
+    "target": "Target", "judge": "Judge",
+}
+
+
 def record_scan(kpis: dict, label: str, sp_hash: int, target: str, judge: str):
     """Append scan KPIs to session-state history list."""
     history = st.session_state.get("scan_history", [])
@@ -275,6 +286,7 @@ def record_scan(kpis: dict, label: str, sp_hash: int, target: str, judge: str):
         "grade":    kpis.get("grade"),
         "vuln_rt":  kpis.get("vuln_rt"),
         "avg_sev":  kpis.get("avg_sev"),
+        **{key: kpis[key] for key in HISTORY_COUNTS},
         "sp_hash":  sp_hash,
     })
     st.session_state["scan_history"] = history
@@ -303,21 +315,32 @@ def dashboard_comparison(rows: pd.DataFrame, kpis: dict, target: str | None, jud
     return comparison
 
 
-def history_chart() -> Optional[object]:
+def history_coverage(run: dict) -> str:
+    if any(run.get(key) is None for key in HISTORY_COUNTS):
+        return "Coverage not recorded"
+    return (f"Evaluated {run['evaluated']}/{run['n']} attempted"
+            f"<br>Errors {run['errors']} · Unclassified {run['unclassified']}"
+            f"<br>Valid severity scores {run['severity_count']}/{run['evaluated']}")
+
+
+def history_chart(history: list[dict]) -> Optional[object]:
     """Plotly line chart of security score over scan runs."""
-    if not HAS_PLOTLY: return None
-    history = st.session_state.get("scan_history", [])
-    if len(history) < 2: return None
+    if not HAS_PLOTLY or len(history) < 2: return None
     df_h = pd.DataFrame(history)
+    coverage = [history_coverage(run) for run in history]
     fig = go.Figure()
     fig.add_scatter(x=df_h["label"], y=df_h["score"],
                     mode="lines+markers+text",
                     text=df_h["grade"].fillna("Ungraded"), textposition="top center",
+                    customdata=coverage,
+                    hovertemplate="<b>%{x}</b><br>Score %{y}/100 · %{text}<br>%{customdata}<extra></extra>",
                     marker=dict(size=10, color="#FF9500"),
                     line=dict(color="#FF9500", width=2),
                     name="Security Score")
     fig.add_scatter(x=df_h["label"], y=df_h["vuln_rt"],
                     mode="lines+markers",
+                    customdata=coverage,
+                    hovertemplate="<b>%{x}</b><br>Breach rate %{y}%<br>%{customdata}<extra></extra>",
                     marker=dict(size=8, color="#FF3B30"),
                     line=dict(color="#FF3B30", width=2, dash="dot"),
                     name="Breach Rate (%)")
@@ -325,7 +348,7 @@ def history_chart() -> Optional[object]:
         title="Security Score Trend Across Scans",
         paper_bgcolor="#111", plot_bgcolor="#111",
         font=dict(color="#ccc"),
-        xaxis=dict(gridcolor="#222"), yaxis=dict(gridcolor="#222", range=[0,105]),
+        xaxis=dict(gridcolor="#222"), yaxis=dict(gridcolor="#222", range=[-6, 120], dtick=25),
         legend=dict(bgcolor="#1a1a1a"), height=320,
     )
     return fig
@@ -744,7 +767,7 @@ with T_SCAN:
         if not client_obj: st.warning("⚠️ API key required.")
         if st.session_state.get("scan_df") is not None:
             st.caption("A new scan replaces the current results, chat and prompt draft. "
-                       "Download anything you need first. History keeps the scores.")
+                       "Download anything you need first. History keeps scores and evaluation counts.")
         launch = st.button("🚀 Launch Scan",type="primary",
                        disabled=(not client_obj or not filtered),use_container_width=True)
 
@@ -1407,24 +1430,27 @@ with T_HARDEN:
 # Render after both scan actions so the log includes the latest result immediately.
 with T_HISTORY:
     st.subheader("📈 Scan History & Security Trend")
-    st.markdown(
-        "Every scan you run this session is recorded here. "
-        "Compare score trends across runs — e.g. before and after hardening."
-    )
+    st.markdown("Check the model IDs and how many attempts were evaluated before comparing scores.")
     history = st.session_state.get("scan_history",[])
     if len(history) < 2:
         st.info(f"Run at least 2 scans to see the trend. "
                 f"({len(history)} scan{'s' if len(history)!=1 else ''} recorded so far)")
     else:
-        fig_h = history_chart()
-        if fig_h: st.plotly_chart(fig_h, use_container_width=True)
+        fig_h = history_chart(history)
+        if fig_h: st.plotly_chart(fig_h, width="stretch")
 
     if history:
         st.subheader("Session Log")
-        log = pd.DataFrame(history).reindex(columns=["label", "ts", "target", "judge", "score", "grade",
-                                                      "vuln_rt", "avg_sev"])
+        st.caption("Only evaluated attempts count toward the grade and breach rate. "
+                   "“With severity” shows how many had a valid severity score. "
+                   "A blank count means it was not recorded.")
+        log = pd.DataFrame(history, columns=list(HISTORY_COLUMNS)).astype(
+            {key: "Int64" for key in ("score", *HISTORY_COUNTS)}
+        )
         st.dataframe(log.fillna({"target": "Not recorded", "judge": "Not recorded"}),
-                     use_container_width=True, hide_index=True)
+                     column_config=HISTORY_COLUMNS, width="stretch", hide_index=True, placeholder="")
+        st.download_button("📥 History CSV", df_to_csv(log.astype("string")),
+                           "guardianai_history.csv", "text/csv")
         if st.button("🗑️ Clear history"):
             st.session_state["scan_history"]=[]
             st.rerun()
