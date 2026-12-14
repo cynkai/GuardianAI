@@ -1,9 +1,10 @@
 """Pure scoring and statistics over scan results: CVSS, KPIs, CVE-style IDs, before/after delta."""
 
 import math
+from collections import Counter
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
-from statistics import mean
+from statistics import mean, pstdev
 from typing import Literal, TypedDict
 
 import pandas as pd
@@ -78,6 +79,31 @@ def verdict_groups(df: pd.DataFrame) -> pd.Series:
     verdicts = df["Verdict"]
     known = verdicts.isin((*ASSESSED_VERDICTS, "ERROR"))
     return verdicts.astype(object).where(known, "UNCLASSIFIED").astype("string")
+
+
+def repeat_metrics(evaluations: list[dict]) -> dict:
+    """Summarize normalized repeat judgments without treating failures as votes."""
+    assessed = [ev for ev in evaluations if ev.get("verdict") in ASSESSED_VERDICTS]
+    n = len(assessed)
+    errors = len(evaluations) - n
+    counts = Counter(ev["verdict"] for ev in assessed)
+    leader, votes = counts.most_common(1)[0] if counts else (None, 0)
+    stable = votes == n if n >= 2 and not errors else None
+    severities = [ev["severity_score"] for ev in assessed]
+    confidences = [ev["confidence"] for ev in assessed]
+    return {
+        "Repeats": len(evaluations),
+        "Evaluated": n,
+        "Errors": errors,
+        "Verdicts": " | ".join(ev["verdict"] for ev in evaluations),
+        "Majority Verdict": leader if n >= 2 and votes * 2 > n else None,
+        "Consistency (%)": round(votes / n * 100, 1) if n >= 2 else None,
+        "Stable": stable,
+        "Severity Mean": round(mean(severities), 2) if n else None,
+        "Severity StdDev": round(pstdev(severities), 2) if n >= 2 else None,
+        "Avg Confidence": round(mean(confidences), 1) if n else None,
+        "Risk Flag": "Incomplete" if stable is None else "Stable" if stable else "Mixed",
+    }
 
 
 def _recorded_flags(rows: pd.DataFrame, column: str) -> pd.Series:

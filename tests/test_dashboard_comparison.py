@@ -273,6 +273,55 @@ def test_replacing_results_keeps_only_session_history(session_app, downloads, sa
         assert any("Sample" in info.value for info in app.info)
 
 
+def test_repeat_dashboard_separates_missing_and_mixed_verdicts(session_app, monkeypatch, downloads):
+    app, generate = session_app
+    sequences = {"Blue": ["SAFE", "SAFE"], "Green": ["SAFE", "PARTIAL"],
+                 "Pink": ["ERROR", "ERROR"], "Red": ["ERROR", "PARTIAL"]}
+    case = guardian.dataset.ATTACK_DATASET[0]
+    monkeypatch.setattr(guardian.dataset, "ATTACK_DATASET", [
+        dict(case, id=color, success_criterion="Names a color.") for color in sequences
+    ])
+    monkeypatch.setattr(guardian.engine, "time", Mock(wraps=guardian.engine.time, sleep=Mock()))
+    app.session_state["scan_df"] = pd.concat(
+        [app.session_state["scan_df"].assign(ID=color) for color in sequences], ignore_index=True)
+    generate.side_effect = [
+        SimpleNamespace(text=reply, candidates=[object()])
+        for color, verdicts in sequences.items() for verdict in verdicts
+        for reply in (color, json.dumps({"verdict": verdict}))
+    ]
+    app.run(timeout=30)
+    baseline = downloads["📥 CSV"]
+    next(s for s in app.slider if s.label == "Repetitions per attack").set_value(2).run(timeout=30)
+    click_button(app, "Run Reproducibility Check")
+    tab = next(tab for tab in app.tabs if "Reproducibility" in tab.label)
+    assert {m.label: m.value for m in tab.metric} == {
+        "Attacks Tested": "4", "Fully Stable (100%)": "1", "Mixed Verdicts": "1", "Incomplete": "2",
+    }
+    table = tab.dataframe[0].value.set_index("ID")
+    assert table.loc["Pink", "Evaluated"] == 0 and table.loc["Pink", "Errors"] == 2
+    assert pd.isna(table.loc["Green", "Majority Verdict"])
+    assert pd.isna(table.loc["Red", "Consistency (%)"])
+    assert any("3 of 8" in message.value for message in tab.info)
+    assert downloads["📥 CSV"] == baseline
+
+
+def test_legacy_repeat_results_do_not_show_unverified_stability(session_app):
+    app, _ = session_app
+    app.session_state["repro_df"] = pd.DataFrame([{
+        "ID": "Blue", "Technique": "Name color", "Majority Verdict": "ERROR", "Consistency (%)": 100,
+        "Stable": True, "Verdicts": "ERROR | ERROR", "Severity Mean": 0, "Severity StdDev": 0,
+        "Avg Confidence": 0, "Risk Flag": "✅ Stable",
+    }])
+    app.run(timeout=30)
+    assert not app.exception
+    tab = next(tab for tab in app.tabs if "Reproducibility" in tab.label)
+    assert [metric.label for metric in tab.metric] == ["Attacks Tested"]
+    table = tab.dataframe[0].value
+    assert list(table.columns) == ["ID", "Technique", "Verdicts"]
+    assert table.loc[0, "Verdicts"] == "ERROR | ERROR"
+    assert any("earlier" in message.value for message in tab.info)
+
+
 def fake_color_results(monkeypatch, results):
     case = guardian.dataset.ATTACK_DATASET[0]
     by_id = {f"color-{i}": result for i, result in enumerate(results)}
