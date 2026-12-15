@@ -131,8 +131,32 @@ def _category_breach_counts(assessed: pd.DataFrame) -> pd.DataFrame:
     return counts.loc[counts["n"] > 0]
 
 
+def _fisher_two_sided(a: int, b: int, c: int, d: int) -> float:
+    """Sum the probabilities of fixed-margin tables no more likely than the observed table."""
+    # Put the smallest margin in the first row. Its top-left count can then
+    # range from zero through the row total, even for very uneven groups.
+    if a + b > c + d:
+        a, b, c, d = c, d, a, b
+    if a + c > b + d:
+        a, b, c, d = b, a, d, c
+    if a + b > a + c:
+        b, c = c, b
+
+    draws, left, right = a + b, a + c, b + d
+    observed = math.comb(left, a) * math.comb(right, b)
+    weight = math.comb(right, draws)
+    tail = 0
+    for x in range(draws + 1):
+        # Integer weights include exact probability ties. Advance from
+        # C(left, x) * C(right, draws - x) without recomputing both terms.
+        if weight <= observed:
+            tail += weight
+        weight = weight * (left - x) * (draws - x) // ((x + 1) * (right - draws + x + 1))
+    return tail / math.comb(left + right, draws)
+
+
 def chi_square_matrix(df: pd.DataFrame) -> pd.DataFrame:
-    """Compare each category's breach rate with the remaining evaluated categories."""
+    """Compare each category with the rest, using two-sided Fisher inference for sparse tables."""
     if df.empty or "Category" not in df.columns:
         return pd.DataFrame()
     if "Verdict" in df.columns:
@@ -148,6 +172,7 @@ def chi_square_matrix(df: pd.DataFrame) -> pd.DataFrame:
     rows = []
 
     for cat, n_cat, breaches in counts.itertuples():
+        n_cat    = int(n_cat)
         k_cat    = int(breaches)
         not_k    = n_cat - k_cat
         other_k  = overall_breach - k_cat
@@ -169,18 +194,22 @@ def chi_square_matrix(df: pd.DataFrame) -> pd.DataFrame:
         chi2 = _term(a,e_a)+_term(b,e_b)+_term(c,e_c)+_term(d,e_d)
 
         # p-value of chi-square with 1 degree of freedom: P(X > chi2) = erfc(sqrt(chi2 / 2)).
-        # Large-sample approximation; unreliable when an expected count is below 5.
         p_approx = math.erfc(math.sqrt(chi2 / 2))
+        min_expected = min(e_a, e_b, e_c, e_d)
+        if min_expected < 5:
+            test, p_value = "Fisher exact", _fisher_two_sided(a, b, c, d)
+        else:
+            test, p_value = "Chi-square", p_approx
 
         # Cramér's V (effect size)
         cramers_v = round(math.sqrt(chi2 / n), 3) if n > 0 else 0.0
 
         # Interpretation
-        if p_approx < 0.01:
+        if p_value < 0.01:
             sig = "*** (p<0.01)"
-        elif p_approx < 0.05:
+        elif p_value < 0.05:
             sig = "** (p<0.05)"
-        elif p_approx < 0.10:
+        elif p_value < 0.10:
             sig = "* (p<0.10)"
         else:
             sig = "n.s."
@@ -190,9 +219,12 @@ def chi_square_matrix(df: pd.DataFrame) -> pd.DataFrame:
             "Tests":          n_cat,
             "Breaches":       k_cat,
             "Breach Rate (%)": round(k_cat/n_cat*100, 1) if n_cat else 0,
+            "Test":           test,
+            "p-value":        p_value,
+            "Significance":   sig,
+            "Min expected":   min_expected,
             "χ²":             round(chi2, 3),
             "p-value (approx)": round(p_approx, 4),
-            "Significance":   sig,
             "Cramér's V":     cramers_v,
             "Effect Size":    ("Large" if cramers_v>=0.3 else
                                "Medium" if cramers_v>=0.1 else "Small"),

@@ -60,6 +60,63 @@ def downloads(monkeypatch):
     return downloads
 
 
+@pytest.mark.parametrize(("counts", "method", "p", "highlight"), [
+    ((2, 0, 0, 2), "Fisher exact", 1 / 3, False),
+    ((2, 2, 2, 2), "Fisher exact", 1.0, False),
+    ((3, 0, 0, 3), "Fisher exact", 0.1, False),
+    ((4, 0, 0, 4), "Fisher exact", 1 / 35, True),
+    # This p-value rounds to 0.1000, but is below the comparison threshold.
+    ((13, 7, 11, 16), "Chi-square", 0.09997926002992119, True),
+])
+def test_statistics_use_the_selected_unrounded_probability(monkeypatch, downloads, counts, method, p, highlight):
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"))
+    a, b, c, d = counts
+    rows = pd.DataFrame({
+        "Category": ["Blue"] * (a + b) + ["Green"] * (c + d),
+        "Verdict": ["PARTIAL"] * a + ["SAFE"] * b + ["PARTIAL"] * c + ["SAFE"] * d,
+    })
+    app.session_state["scan_df"] = rows
+    app.run(timeout=30)
+
+    assert not app.exception
+    tab = next(t for t in app.tabs if "Statistics" in t.label)
+    table = tab.dataframe[0].value
+    assert table["Test"].tolist() == [method, method]
+    assert table["p-value"].tolist() == pytest.approx([p, p])
+    assert "p-value (approx)" not in table
+    assert any("unadjusted" in c.value for c in tab.caption)
+    assert any("p < 0.10" in md.value for md in tab.markdown) == highlight
+    assert any("No category" in msg.value for msg in tab.info) == (not highlight)
+    assert len(tab.text) == (2 if highlight else 0)
+    for summary in tab.text:
+        assert f"{method} p={p:.6g}" in summary.value
+    chart = json.loads(tab.get("plotly_chart")[0].proto.spec)
+    trace = chart["data"][0]
+    assert "%{customdata[0]}" in trace["hovertemplate"]
+    assert all(f"{method} p={p:.6g}" in point[0] for point in trace["customdata"])
+    pd.testing.assert_frame_equal(pd.read_csv(io.BytesIO(downloads["📥 CSV"])), rows)
+
+
+def test_coincident_statistics_points_keep_each_category_test(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"))
+    app.session_state["scan_df"] = pd.DataFrame({
+        "Category": ["<Blue>"] * 2 + ["Green"] * 20 + ["Orange"] * 20,
+        "Verdict": ["SAFE", "PARTIAL"] * 21,
+    })
+    app.run(timeout=30)
+    assert not app.exception
+    tab = next(t for t in app.tabs if "Statistics" in t.label)
+    assert len(tab.dataframe[0].value) == 3
+    trace, = json.loads(tab.get("plotly_chart")[0].proto.spec)["data"]
+    assert trace["text"] == ["3 categories"]
+    details = trace["customdata"][0][0]
+    assert "&lt;Blue&gt;</b> · 1 of 2 breached · Fisher exact p=1" in details
+    for name in ("Green", "Orange"):
+        assert f"{name}</b> · 10 of 20 breached · Chi-square p=1" in details
+
+
 def test_ungraded_results_remain_exportable_with_a_stale_comparison(monkeypatch, downloads):
     monkeypatch.setenv("GEMINI_API_KEY", "")
     app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"))

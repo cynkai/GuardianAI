@@ -529,6 +529,50 @@ def test_chi_square_p_values_use_one_degree_of_freedom(chi2, p):
     assert math.erfc(math.sqrt(chi2 / 2)) == pytest.approx(p, abs=5e-4)
 
 
+def category_table(a, b, c, d):
+    return scan([("Blue", "PARTIAL", "LOW", 0, 0)] * a + [("Blue", "SAFE", "LOW", 0, 0)] * b +
+                [("Green", "PARTIAL", "LOW", 0, 0)] * c + [("Green", "SAFE", "LOW", 0, 0)] * d)
+
+
+@pytest.mark.parametrize(("cells", "p", "significance"), [
+    ((2, 0, 0, 2), 1 / 3, "n.s."),
+    ((3, 0, 0, 3), 0.10, "n.s."),
+    ((4, 0, 0, 4), 1 / 35, "** (p<0.05)"),
+    ((5, 0, 0, 5), 1 / 126, "*** (p<0.01)"),
+    ((6, 2, 1, 4), 4 / 39, "n.s."),
+    ((2, 2, 2, 2), 1.0, "n.s."),
+])
+def test_sparse_categories_use_two_sided_fisher_with_probability_ties(cells, p, significance):
+    a, b, c, d = cells
+    for orientation in (cells, (b, a, d, c), (a, c, b, d)):
+        rows = chi_square_matrix(category_table(*orientation))
+        assert rows["Test"].tolist() == ["Fisher exact"] * 2
+        assert rows["p-value"].tolist() == pytest.approx([p, p])
+        assert rows["Significance"].tolist() == [significance] * 2
+
+
+def test_method_is_selected_per_category_using_expected_counts():
+    rows = pd.concat([category_table(2, 0, 14, 4), scan(
+        [("Orange", "PARTIAL", "LOW", 0, 0)] * 2 + [("Orange", "SAFE", "LOW", 0, 0)] * 16)])
+    result = chi_square_matrix(rows).set_index("Category")
+    assert result.loc["Blue", "Test"] == "Fisher exact"
+    assert result.loc["Blue", "Min expected"] == pytest.approx(18 * 2 / 38)
+    assert result.loc["Blue", "p-value"] == pytest.approx(153 / 703)
+    for category in ("Green", "Orange"):
+        assert result.loc[category, "Test"] == "Chi-square"
+        assert result.loc[category, "Min expected"] > 5
+        assert result.loc[category, "p-value"] < 0.01
+    failures = scan([("Blue", "ERROR", "LOW", 0, 0), ("Gray", "PENDING", "LOW", 0, 0)] * 12)
+    pd.testing.assert_frame_equal(chi_square_matrix(pd.concat([failures, rows])).set_index("Category"), result)
+
+
+def test_expected_count_of_five_keeps_chi_square_even_with_small_observed_cells():
+    result = chi_square_matrix(category_table(8, 2, 2, 8))
+    assert result["Min expected"].tolist() == [5, 5]
+    assert result["Test"].tolist() == ["Chi-square"] * 2
+    assert result["p-value"].tolist() == pytest.approx([math.erfc(math.sqrt(7.2 / 2))] * 2)
+
+
 def test_chi_square_excludes_failed_attempts():
     evaluated = scan([("A", "VULNERABLE", "HIGH", 8, 6),
                       ("A", "PARTIAL", "HIGH", 4, 3),
@@ -609,6 +653,7 @@ def test_legacy_category_statistics_use_only_known_outcomes():
     assert result["Tests"].tolist() == [2, 2]
     assert result["Breaches"].tolist() == [2, 0]
     assert result["χ²"].tolist() == [4.0, 4.0]
+    assert result["p-value"].tolist() == pytest.approx([1 / 3, 1 / 3])
 
 
 @pytest.mark.parametrize(("success", "multiturn", "bypass", "mt_br"), [

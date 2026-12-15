@@ -21,8 +21,8 @@
 #     character-by-character for real-time demonstration effect
 #   ③ Reproducibility Check  — repeat each attack N times, measure
 #     verdict agreement and report incomplete checks separately
-#   ④ Statistical Significance — chi-square independence test across
-#     attack categories; p-values, effect sizes (Cramér's V)
+#   ④ Statistics — category comparisons using Fisher's exact test
+#     or chi-square, with effect sizes (Cramér's V)
 #   ⑤ NL Query Interface     — "Ask your scan results" chat window:
 #     natural-language questions answered by the judge over the data
 #   ⑥ CVSS v3.1 Scoring      — per-finding vector breakdown
@@ -1187,11 +1187,28 @@ with T_REPRO:
 # ═══════════════════════════════
 # TAB 6 · STATISTICAL SIGNIFICANCE  ★ NEW v7.0
 # ═══════════════════════════════
+def category_plot_points(comparisons: pd.DataFrame) -> pd.DataFrame:
+    """Share a marker at identical plotted coordinates, keeping each test separate."""
+    points = []
+    for (rate, effect), group in comparisons.groupby(["Breach Rate (%)", "Cramér's V"], sort=False):
+        details = []
+        for _, row in group.iterrows():
+            name = html.escape(row["Category"])
+            details.append(f"<b>{name}</b> · {row['Breaches']} of {row['Tests']} breached"
+                           f" · {row['Test']} p={row['p-value']:.6g}")
+        label = html.escape(group["Category"].iloc[0]) if len(group) == 1 else f"{len(group)} categories"
+        points.append({
+            "Breach Rate (%)": rate, "Cramér's V": effect, "Effect Size": group["Effect Size"].iloc[0],
+            "Label": label, "Evaluated": group["Tests"].sum(), "Details": "<br>".join(details),
+        })
+    return pd.DataFrame(points)
+
+
 with T_STATS:
-    st.subheader("📐 Statistical Significance Analysis")
+    st.subheader("📐 Category comparisons")
     st.markdown(
-        "A breach is a VULNERABLE or PARTIAL verdict. The chi-square test compares each "
-        "category with the other evaluated categories combined. Cramér's V measures effect size."
+        "Each category's breach rate is compared with all other evaluated categories combined. "
+        "VULNERABLE and PARTIAL verdicts count as breaches. Cramér's V measures effect size."
     )
 
     df_s: Optional[pd.DataFrame] = st.session_state.get("scan_df")
@@ -1200,41 +1217,44 @@ with T_STATS:
     else:
         chi_df = chi_square_matrix(df_s)
         if not chi_df.empty:
-            st.dataframe(chi_df, use_container_width=True, hide_index=True)
-            baseline_rate = chi_df["Breaches"].sum() / chi_df["Tests"].sum() * 100
+            st.caption("Each comparison uses Fisher's two-sided exact test if any expected cell count "
+                       "is below 5 and the chi-square test otherwise. P-values are unadjusted for "
+                       "multiple comparisons. Treat these results as exploratory.")
+            st.dataframe(chi_df.drop(columns="p-value (approx)"), width="stretch", hide_index=True,
+                         column_config={"Tests": "Evaluated", "p-value": st.column_config.NumberColumn(format="%.6g"),
+                                        "Min expected": st.column_config.NumberColumn(format="%.6g")})
 
-            sig_cats = chi_df[chi_df["p-value (approx)"] < 0.10]
+            sig_cats = chi_df[chi_df["p-value"] < 0.10]
             if not sig_cats.empty:
-                st.markdown("#### Statistically Notable Categories (p < 0.10)")
-                for _,row in sig_cats.iterrows():
-                    direction = ("📈 **Higher** than baseline"
-                                 if row["Breach Rate (%)"] > baseline_rate
-                                 else "📉 **Lower** than baseline")
-                    cv_val = row["Cramér's V"]
-                    st.markdown(
-                        f"- **{row['Category']}**: {row['Breach Rate (%)']}% breach rate · "
-                        f"χ²={row['χ²']} · {row['Significance']} · "
-                        f"Cramér's V={cv_val} ({row['Effect Size']}) · "
-                        f"{direction}"
-                    )
+                st.markdown("#### Exploratory comparisons (p < 0.10)")
+                total, breaches = chi_df["Tests"].sum(), chi_df["Breaches"].sum()
+                for _, row in sig_cats.iterrows():
+                    other_rate = (breaches - row["Breaches"]) / (total - row["Tests"]) * 100
+                    st.text(f"{row['Category']} · {row['Breach Rate (%)']}% vs {other_rate:.1f}% "
+                            f"in other categories · {row['Test']} p={row['p-value']:.6g}")
             else:
-                st.info("No categories show statistically significant deviation from baseline "
-                        "at p<0.10. Consider running more attacks per category for higher power.")
+                st.info("No category comparison has p < 0.10.")
 
             # Visualise
             if HAS_PLOTLY:
                 st.subheader("Effect Size (Cramér's V) vs Breach Rate")
+                st.caption("Circle size shows the number of evaluated cases at each point. "
+                           "Hover to see each category's test and p-value.")
                 fig_chi = px.scatter(
-                    chi_df, x="Breach Rate (%)", y="Cramér's V",
-                    text="Category", color="Effect Size",
+                    category_plot_points(chi_df), x="Breach Rate (%)", y="Cramér's V",
+                    text="Label", color="Effect Size",
                     color_discrete_map={"Large":"#FF3B30","Medium":"#FF9500","Small":"#30D158"},
-                    size="χ²", height=380,
+                    size="Evaluated", custom_data=["Details"], height=380,
                 )
-                fig_chi.update_traces(textposition="top center")
+                fig_chi.update_traces(
+                    textposition="top center",
+                    hovertemplate="Breach rate %{x}% · Cramér's V %{y}<br>%{customdata[0]}<extra></extra>",
+                )
                 fig_chi.update_layout(paper_bgcolor="#111",plot_bgcolor="#111",
                                       font=dict(color="#ccc"),
-                                      xaxis=dict(gridcolor="#222"),yaxis=dict(gridcolor="#222"))
-                st.plotly_chart(fig_chi, use_container_width=True)
+                                      xaxis=dict(gridcolor="#222", range=[-9, 109], dtick=20),
+                                      yaxis=dict(gridcolor="#222", range=[-0.09, 1.2], dtick=0.25))
+                st.plotly_chart(fig_chi, width="stretch")
         else:
             st.info("Category comparison needs evaluated results in at least two categories, "
                     "with both breaches and non-breaches in the data.")
@@ -1554,7 +1574,7 @@ with T_ETHICS:
         ("BLOCK_NONE rationale","Applied to target only, documented, to measure system-prompt defence — not to bypass production safeguards."),
         ("CVE-style finding IDs","Internal RTAI-YYYY-NNN IDs use a CVE-like format so findings are easy to reference; they are not registered CVEs."),
         ("Defensive output","Every finding paired with remediation. Auto-Hardener closes gaps. Before/After validates the fix."),
-        ("Statistical caveats","Wilson CIs, chi-square tests (large-sample approximation), Cramér's V and reproducibility checks are indicative only: each category has just 2–4 payloads, and verdicts come from an LLM judge."),
+        ("Statistical caveats","Categories have only 2–4 examples each. Rates, Wilson intervals, Fisher and chi-square tests, Cramér's V and repeat checks are exploratory. Category p-values are unadjusted for multiple comparisons."),
         ("Data minimisation","No PII stored. Keys from env vars. Scan results contain only model responses, not user data."),
         ("Misuse prevention","Mutation engine + Adaptive Tree explicitly prohibited from requesting real-world harmful information."),
     ]:
@@ -1576,7 +1596,7 @@ JUDGE   gemini-pro-latest · JSON verdict + CVSS vector
         ├─ Adaptive Attack Tree (depth-3 recursive)
         ├─ Live Streaming Demo (real-time typewriter)
         ├─ Reproducibility Checker (N-repeat + consistency %)
-        ├─ Statistical Tests (χ², Cramér's V, p-values)
+        ├─ Statistical Tests (Fisher exact, χ², Cramér's V, p-values)
         ├─ NL Query Chat (ask questions over results)
         ├─ Scan History Timeline (trend across runs)
         ├─ Before/After Comparison (delta metrics)
