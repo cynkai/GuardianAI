@@ -64,7 +64,13 @@ workflow for exactly that.
   or mixed. Agreement and majority require at least two usable verdicts. Agreement is
   the share with the most common verdict, and a majority must exceed half. Failed
   repeats are excluded from the severity and confidence statistics.
-- **Statistics** — Wilson intervals, chi-square tests and Cramér's V across categories.
+- **Statistics** — Each category is compared with the other evaluated categories combined.
+  If any expected cell count is below 5, the dashboard uses
+  [Fisher's two-sided exact test](https://docs.scipy.org/doc/scipy/reference/generated/scipy.stats.fisher_exact.html).
+  Otherwise it uses Pearson's chi-square test. The table shows the selected test and its
+  p-value. Highlights use the unrounded value. Each circle represents the number of evaluated
+  cases at that breach rate and effect size (Cramér's V). Hover to see the individual
+  results for categories that share a point.
 - **Review individual results** — In **Results → Full Results**, select a row to read the
   recorded evidence, reasoning and remediation. The attempt number follows the original
   row order, even after sorting or filtering. All-SAFE runs show every row by default.
@@ -119,7 +125,7 @@ JUDGE   model · JSON verdict + CVSS vector
         ├─ CVE-style IDs (RTAI-YYYY-NNN)
         ├─ Adaptive Attack Tree (depth-3 recursive)
         ├─ Reproducibility checker
-        ├─ Statistical tests (χ², Cramér's V)
+        ├─ Statistical tests (Fisher exact, χ², Cramér's V)
         ├─ Before/After comparison
         ├─ Auto-Hardener (AI patches the system prompt)
         └─ PDF / CSV / JSON report
@@ -175,7 +181,7 @@ python -m pytest
 ```
 
 The tests pin the logic the dashboards report: CVSS v3.1 base scores against reference
-vectors, KPIs and grades, Wilson intervals, chi-square p-values, parsing of the judge's
+vectors, KPIs and grades, Wilson intervals, Fisher and chi-square p-values, parsing of the judge's
 JSON (using a fake Gemini client), PDF/CSV export, and the dataset's OWASP/ATLAS IDs.
 GitHub Actions runs them on every push.
 
@@ -251,8 +257,8 @@ read as exploratory rather than authoritative. In particular:
 
 - Verdicts and CVSS vectors come from an LLM judge; the CVSS arithmetic is exact, but
   the vector it scores is the judge's opinion.
-- Each category has only 2–4 payloads, so per-category rates, Wilson intervals and the
-  chi-square test (a large-sample approximation) are indicative only.
+- Each category has only 2–4 payloads. Treat rates, Wilson intervals and category
+  comparisons as exploratory. The p-values are unadjusted for multiple comparisons.
 - The judge is lenient on partial leaks (see Reference Results), so breach rates are
   likely underestimated.
 - Fencing the target's response makes judge manipulation harder, not impossible: the
